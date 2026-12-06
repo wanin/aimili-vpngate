@@ -1263,6 +1263,30 @@ class ManagerLogicTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "不一致"):
                 manager.read_mirror_freshness(csv_text + "\n")
 
+    def test_feed_refresh_keeps_nodes_used_by_extra_channels(self) -> None:
+        nodes = self.write_nodes(2)
+        channel = manager.ProxyChannel(1, 7929)
+        channel.node_id = "node-1"
+        channel.status = "online"
+        manager.proxy_channels[1] = channel
+        try:
+            # 新一轮订阅里没有 node-1（源站下线），但在用节点必须留着，否则面板只能显示原始 ID
+            with (
+                mock.patch.object(manager, "fetch_candidates", return_value=[dict(nodes[0])]),
+                mock.patch.object(manager, "test_multiple_nodes", return_value=[]),
+            ):
+                manager.maintain_valid_nodes(force=True)
+            kept = {n["id"] for n in manager.read_nodes()}
+            self.assertIn("node-1", kept)
+        finally:
+            manager.proxy_channels.clear()
+
+    def test_channel_status_falls_back_to_country_from_node_id(self) -> None:
+        # 节点已从列表消失时，前端用 node_id 前缀（KR_/JP_/…）还原国家，不再直接显示 ID
+        self.assertIn("function countryFromNodeId(nodeId)", manager.INDEX_HTML)
+        self.assertIn(": (countryFromNodeId(ch.node_id) || \"已连接\");", manager.INDEX_HTML)
+        self.assertNotIn(': (ch.node_id || "已连接");', manager.INDEX_HTML)
+
     def test_strict_residential_metadata_survives_periodic_refresh(self) -> None:
         candidate = self.write_nodes(1)[0]
         enriched = dict(candidate, ip_type="residential", ip_type_confidence="high", ip_type_sources=["test"], geo_country_short="JP")

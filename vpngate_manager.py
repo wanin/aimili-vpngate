@@ -3241,7 +3241,10 @@ def maintain_valid_nodes(force: bool = False, *, startup_preference: str | None 
             previous = {n["id"]: n for n in read_nodes()}
             # A connection or the independent bootstrap probe may finish while the feed is loading.
             live_id = active_openvpn_node_id if active_openvpn_running() else ""
-            protected = {live_id, connecting_node_id, seed_id} - {""}
+            # 正在使用的节点（主连接 + 各附加通道）必须原样保留：新列表里没有它时，
+            # 面板仍要能显示国家与地址，探测也不能把它判成不可用。
+            protected = {live_id, connecting_node_id, seed_id} | channel_in_use_node_ids()
+            protected.discard("")
             merged = {nid: previous[nid] for nid in protected if nid in previous}
             for node in candidates:
                 nid = node["id"]
@@ -5105,6 +5108,15 @@ function countryFlag(countryShort) {
   return /^[A-Z]{2}$/.test(code) ? code : "";
 }
 
+// 节点 ID 由「国家代码_IP_端口_协议」拼成；节点已从列表消失（源站下线）时靠它还原国家。
+function countryFromNodeId(nodeId) {
+  const match = String(nodeId || "").trim().match(/^([A-Za-z]{2})_/);
+  if (!match) return "";
+  const code = match[1].toUpperCase();
+  if (code === "XX") return "";
+  return regionNameZh(code) || code;
+}
+
 // 节点当前实际生效的延迟：优先节点自身的实测值；已连接但节点值为 0 时，回落到所在通道的实测延迟。
 function latencyForNode(node, fallbackMs) {
   const measured = Number(node && node.latency_ms) || 0;
@@ -5338,7 +5350,7 @@ function renderConnection(activeNode) {
   }
   $("active_node_card").dataset.tone = tone;
   setText($("connection_status"), title);
-  setText($("connection_node"), tunnelNode ? `${translateCountry(tunnelNode.country, tunnelNode.country_short)} · ${nodeAddress(tunnelNode)}` : "—");
+  setText($("connection_node"), tunnelNode ? `${translateCountry(tunnelNode.country, tunnelNode.country_short)} · ${nodeAddress(tunnelNode)}` : (countryFromNodeId(state.active_openvpn_node_id) || "—"));
   renderProxyChannels();
 }
 
@@ -5405,7 +5417,9 @@ function renderProxyChannels() {
       status.textContent = `切换失败：${failure.message}`;
     } else if (viewStatus === "online") {
       const node = nodes.find(n => n.id === ch.node_id);
-      const label = node ? translateCountry(node.country, node.country_short) : (ch.node_id || "已连接");
+      const label = node
+        ? translateCountry(node.country, node.country_short)
+        : (countryFromNodeId(ch.node_id) || "已连接");
       status.textContent = [label, ch.latency_ms ? ch.latency_ms + " ms" : ""].filter(Boolean).join(" · ");
     } else if (viewStatus === "connecting") {
       status.textContent = ch.index === 0 ? "正在建立隧道…" : "正在建立独立隧道…";

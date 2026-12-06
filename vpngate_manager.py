@@ -228,7 +228,6 @@ BLACKLIST_FILE = DATA_DIR / "blacklist.json"
 API_CACHE_FILE = DATA_DIR / "api_snapshot.csv"
 API_CACHE_META_FILE = DATA_DIR / "api_snapshot.meta.json"
 BUNDLED_SNAPSHOT_FILE = ROOT_DIR / "mirror" / "vpngate.csv"
-GITHUB_SETTINGS_FILE = DATA_DIR / "github_settings.json"
 WEB_LOG_MAX_ENTRIES = 500
 _last_cleanup_time = 0.0
 
@@ -635,8 +634,6 @@ def get_state() -> dict[str, Any]:
     state["deployment_mode"] = DEPLOYMENT_MODE
     state["deployment_mode_label"] = DEPLOYMENT_MODE_LABEL
     state["update_command"] = UPDATE_COMMAND
-    state["github_token_saved"] = bool(load_github_settings().get("token"))
-    state["github_token_hint"] = mask_token(load_github_settings().get("token"))
     
     # Pre-populate settings inputs in UI
     ui_cfg = load_ui_config()
@@ -1550,34 +1547,6 @@ def handshake_for_node(node: dict[str, Any]) -> tuple[int, float]:
         return handshake_stats.get(key, (0, 0.0))
 
 
-def load_github_settings() -> dict[str, str]:
-    token = ""
-    try:
-        data = json.loads(GITHUB_SETTINGS_FILE.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            token = str(data.get("token") or "").strip()
-    except (OSError, ValueError):
-        token = ""
-    if not token:
-        token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
-    return {"token": token}
-
-
-def save_github_settings(token: str) -> None:
-    DATA_DIR.mkdir(exist_ok=True, parents=True)
-    payload = {"token": str(token or "").strip()}
-    write_private_text(GITHUB_SETTINGS_FILE, json.dumps(payload, ensure_ascii=False))
-
-
-def mask_token(token: str) -> str:
-    token = str(token or "")
-    if not token:
-        return ""
-    if len(token) <= 8:
-        return "*" * len(token)
-    return f"{token[:4]}…{token[-4:]}"
-
-
 web_update_state: dict[str, Any] = {
     "running": False,
     "phase": "idle",
@@ -1637,10 +1606,7 @@ def start_web_update(expected_version: str = "") -> dict[str, Any]:
 
     def worker() -> None:
         try:
-            token = load_github_settings().get("token", "")
-            result = web_update.install_release(
-                GITHUB_REPOSITORY, token, ROOT_DIR, DATA_DIR, expected_version, on_phase
-            )
+            result = web_update.install_release(GITHUB_REPOSITORY, ROOT_DIR, DATA_DIR, expected_version, on_phase)
             message = f"已升级到 V{result.get('to_version')}，服务正在重启，约 10 秒后页面自动刷新"
             with web_update_lock:
                 web_update_state.update(
@@ -7430,14 +7396,9 @@ class Handler(BaseHTTPRequestHandler):
             connection_state["valid_nodes"] = sum(n.get("probe_status") == "available" for n in nodes)
             self.send_json({"nodes": stripped_nodes, "state": connection_state, "revision": revision})
         elif effective_path == "/api/check_update":
-            settings = load_github_settings()
-            result = update_check.check_latest_release(
-                GITHUB_REPOSITORY, APP_VERSION, settings.get("token", "")
-            )
+            result = update_check.check_latest_release(GITHUB_REPOSITORY, APP_VERSION)
             result["current"] = APP_VERSION
             result["repo"] = GITHUB_REPOSITORY
-            result["token_saved"] = bool(settings.get("token"))
-            result["token_hint"] = mask_token(settings.get("token", ""))
             self.send_json(result)
         elif effective_path == "/api/update_status":
             with web_update_lock:
@@ -7701,23 +7662,6 @@ class Handler(BaseHTTPRequestHandler):
             expected = str(payload.get("version") or "").strip()
             result = start_web_update(expected)
             self.send_json(result, HTTPStatus.OK if result.get("ok") else HTTPStatus.CONFLICT)
-            return
-
-        if effective_path == "/api/github_token":
-            try:
-                payload = self.read_json_body()
-                token = str(payload.get("token") or "").strip()
-                if token and not re.fullmatch(r"[A-Za-z0-9_\-]{20,255}", token):
-                    self.send_json({"ok": False, "error": "Token 格式不正确"}, HTTPStatus.BAD_REQUEST)
-                    return
-                save_github_settings(token)
-                if token:
-                    log_to_json("INFO", "Settings", "已更新 GitHub 只读 Token（用于版本检查）")
-                else:
-                    log_to_json("INFO", "Settings", "已清除 GitHub Token")
-                self.send_json({"ok": True, "token_saved": bool(token), "token_hint": mask_token(token)})
-            except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
             return
 
         if effective_path == "/api/update_credentials":

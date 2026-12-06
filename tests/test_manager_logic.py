@@ -979,10 +979,26 @@ class ManagerLogicTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual("bad_repo", result["reason"])
 
-    def test_github_token_helpers(self) -> None:
-        self.assertEqual("*****", manager.mask_token("short"))
-        self.assertEqual("ghp_…cdef", manager.mask_token("ghp_1234567890abcdef"))
-        self.assertEqual("", manager.mask_token(""))
+    def test_update_check_uses_public_repo_without_token(self) -> None:
+        """公开仓库即可，代码里不再有 Token 通路。"""
+        import inspect
+
+        import update_check
+
+        self.assertNotIn("Authorization", inspect.getsource(update_check))
+        self.assertFalse(hasattr(manager, "load_github_settings"))
+        self.assertFalse(hasattr(manager, "GITHUB_SETTINGS_FILE"))
+        self.assertNotIn("/api/github_token", manager.INDEX_HTML)
+        self.assertIn("本功能不需要 Token", update_check.PRIVATE_REPO_HINT)
+
+    def test_update_check_requires_no_token_argument(self) -> None:
+        import inspect
+
+        import update_check
+
+        for func in (update_check.check_latest_release, update_check.list_release_assets, update_check.download_asset):
+            params = list(inspect.signature(func).parameters)
+            self.assertNotIn("token", params)
 
     def test_web_update_covers_all_shipped_modules(self) -> None:
         import update_check

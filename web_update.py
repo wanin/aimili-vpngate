@@ -146,7 +146,6 @@ def restart_service(delay: int = 2) -> str:
 
 def install_release(
     repo: str,
-    token: str,
     root: Path,
     data_dir: Path,
     expected_version: str = "",
@@ -158,7 +157,7 @@ def install_release(
             on_phase(name, message)
 
     phase("check", "正在获取 Release 资产清单…")
-    listing = update_check.list_release_assets(repo, token)
+    listing = update_check.list_release_assets(repo)
     if not listing.get("ok"):
         raise UpdateError(str(listing.get("error") or "无法获取 Release 信息"))
     version = str(listing.get("version") or "")
@@ -175,13 +174,13 @@ def install_release(
         temp = Path(temp_name)
         archive_path = temp / archive_name
         phase("download", f"正在下载 {archive_name}…")
-        ok, error = update_check.download_asset(str(assets[archive_name]["url"]), token, archive_path)
+        ok, error = update_check.download_asset(str(assets[archive_name]["url"]), archive_path)
         if not ok:
             raise UpdateError(error)
 
         phase("verify", "正在校验安装包完整性…")
         checksums_path = temp / update_check.CHECKSUMS_ASSET
-        ok, error = update_check.download_asset(str(assets[update_check.CHECKSUMS_ASSET]["url"]), token, checksums_path)
+        ok, error = update_check.download_asset(str(assets[update_check.CHECKSUMS_ASSET]["url"]), checksums_path)
         if not ok:
             raise UpdateError(error)
         ok, error = update_check.verify_checksums(checksums_path, archive_name, update_check.sha256_file(archive_path))

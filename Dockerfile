@@ -24,7 +24,7 @@ RUN apt-get update \
 
 WORKDIR /app
 COPY VERSION README.md LICENSE ./
-COPY vpngate_manager.py vpn_utils.py proxy_server.py snapshot_utils.py auth_store.py panel_access.py ./
+COPY vpngate_manager.py vpn_utils.py proxy_server.py snapshot_utils.py auth_store.py panel_access.py update_check.py ./
 COPY mirror ./mirror
 
 ENV PYTHONUNBUFFERED=1 \
@@ -37,7 +37,7 @@ ENV PYTHONUNBUFFERED=1 \
     LOCAL_PROXY_PORT=7928
 
 RUN mkdir -p /data \
-    && python3 -m py_compile vpngate_manager.py vpn_utils.py proxy_server.py snapshot_utils.py auth_store.py panel_access.py
+    && python3 -m py_compile vpngate_manager.py vpn_utils.py proxy_server.py snapshot_utils.py auth_store.py panel_access.py update_check.py
 
 VOLUME ["/data"]
 EXPOSE 8787/tcp 7928-7937/tcp

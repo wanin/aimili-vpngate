@@ -23,6 +23,7 @@ RELEASE_FILES = [
     "auth_store.py",
     "panel_access.py",
     "release_utils.py",
+    "update_check.py",
     "Dockerfile",
     "compose.yaml",
 ]

@@ -3579,16 +3579,23 @@ INDEX_HTML = r"""<!doctype html>
     .connection .address, .node-address { font-family: ui-monospace, Consolas, monospace; font-variant-numeric: tabular-nums; }
     .connection-note { grid-column: 1/-1; margin: 0; color: #b0bfd2; font-size: 13px; overflow-wrap: anywhere; }
     .proxy-channel-list { grid-column: 1/-1; display: grid; gap: 8px; }
-    .proxy-channel-list .channel-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px; padding: 8px 10px; border: 1px solid #253043; border-radius: 8px; background: #101828; }
-    .proxy-channel-list .channel-name { font-size: 13px; color: #a7b3c6; min-width: 88px; }
-    .proxy-channel-list .channel-status { font-size: 12px; color: #8fa0b8; margin-left: auto; overflow-wrap: anywhere; }
+    .proxy-channel-list .channel-row { display: grid; grid-template-columns: 142px 190px 178px minmax(0, 1fr) auto; align-items: center; gap: 8px 16px; padding: 8px 10px; border: 1px solid #253043; border-radius: 8px; background: #101828; }
+    .proxy-channel-list .channel-name { font-size: 13px; color: #a7b3c6; white-space: nowrap; }
+    .proxy-channel-list .channel-row .connection-value { min-width: 0; overflow-wrap: anywhere; }
+    .proxy-channel-list .channel-status { font-size: 12px; color: #8fa0b8; justify-self: start; overflow-wrap: anywhere; }
     .proxy-channel-list .channel-row[data-tone="ok"] .channel-status { color: #47d4a3; }
     .proxy-channel-list .channel-row[data-tone="busy"] .channel-status { color: #f3bb62; }
     .proxy-channel-list .channel-row[data-tone="error"] .channel-status { color: #fa8395; }
     .proxy-channel-list .channel-row[data-tone="off"] { opacity: 0.72; }
-    .proxy-channel-list .channel-exit { font-size: 12px; color: #cbd5e6; font-variant-numeric: tabular-nums; }
+    .proxy-channel-list .channel-exit { font-size: 12px; color: #cbd5e6; font-variant-numeric: tabular-nums; white-space: nowrap; }
     .proxy-channel-list .channel-exit[data-tone="ok"] { color: #7ee0bb; }
-    .proxy-channel-list .channel-actions { display: flex; gap: 8px; margin-left: auto; }
+    .proxy-channel-list .channel-actions { display: flex; gap: 8px; justify-self: end; }
+    @media (max-width: 820px) {
+      .proxy-channel-list .channel-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 10px; }
+      .proxy-channel-list .channel-name { white-space: normal; }
+      .proxy-channel-list .channel-status { margin-left: auto; }
+      .proxy-channel-list .channel-actions { margin-left: auto; justify-self: auto; }
+    }
     .proxy-channel-list .channel-btn { padding: 4px 10px; font-size: 12px; border: 1px solid #33405a; border-radius: 6px; min-height: 28px; }
     .proxy-channel-list .channel-btn[disabled] { opacity: 0.5; cursor: default; }
     .channel-picker { display: grid; gap: 8px; max-height: 52vh; overflow-y: auto; }
@@ -3624,107 +3631,6 @@ INDEX_HTML = r"""<!doctype html>
     .filter-check input { accent-color: #797ee8; }
     .node-panel button[aria-expanded="true"], .node-panel .has-filters { color: #c1c7ff; border-color: #666caa; }
     .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-    .vps-links {
-      display: grid;
-      grid-template-columns: repeat(2, 1fr);
-      gap: 16px;
-    }
-    
-    @media (max-width: 576px) {
-      .vps-links {
-        grid-template-columns: 1fr;
-      }
-    }
-    
-    .vps-item {
-      background: rgba(255, 255, 255, 0.02);
-      border: 1px solid rgba(255, 255, 255, 0.04);
-      border-radius: 12px;
-      padding: 20px;
-      display: flex;
-      flex-direction: column;
-      gap: 14px;
-      justify-content: space-between;
-      transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
-      box-shadow: 0 4px 20px rgba(0, 0, 0, 0.15);
-    }
-    
-    .vps-item:hover {
-      background: rgba(255, 255, 255, 0.05);
-      border-color: rgba(99, 102, 241, 0.3);
-      transform: translateY(-2px);
-      box-shadow: 0 8px 30px rgba(99, 102, 241, 0.1);
-    }
-    
-    .vps-tag {
-      font-size: 11px;
-      font-weight: 700;
-      padding: 4px 10px;
-      border-radius: 6px;
-      width: fit-content;
-      text-transform: uppercase;
-      letter-spacing: 0.5px;
-    }
-    
-    .tag-normal {
-      background: rgba(99, 102, 241, 0.15);
-      color: #a5b4fc;
-      border: 1px solid rgba(99, 102, 241, 0.2);
-    }
-    
-    .tag-premium {
-      background: rgba(16, 185, 129, 0.15);
-      color: #6ee7b7;
-      border: 1px solid rgba(16, 185, 129, 0.2);
-    }
-    
-    .vps-desc {
-      font-size: 13px;
-      color: var(--text-secondary);
-      line-height: 1.6;
-      flex: 1;
-    }
-    
-    .vps-btn {
-      align-self: stretch;
-      text-decoration: none;
-      background: rgba(255, 255, 255, 0.05);
-      border: 1px solid rgba(255, 255, 255, 0.08);
-      color: var(--text-primary);
-      font-size: 12px;
-      font-weight: 600;
-      padding: 8px 16px;
-      border-radius: 8px;
-      transition: all 0.2s ease;
-      text-align: center;
-    }
-    
-    .vps-item:hover .vps-btn {
-      background: var(--primary-gradient);
-      border-color: transparent;
-      color: white;
-      box-shadow: 0 4px 10px rgba(99, 102, 241, 0.2);
-    }
-    
-    .vps-footer {
-      border-top: 1px dashed rgba(255, 255, 255, 0.08);
-      padding-top: 12px;
-      font-size: 13px;
-      color: var(--text-secondary);
-      text-align: center;
-    }
-    
-    .forum-link {
-      color: #818cf8;
-      font-weight: 700;
-      text-decoration: none;
-      transition: color 0.2s ease;
-    }
-    
-    .forum-link:hover {
-      color: #a5b4fc;
-      text-decoration: underline;
-    }
 
     .country-filter {
       position: relative;
@@ -3926,9 +3832,6 @@ INDEX_HTML = r"""<!doctype html>
     .dialog-head, .dialog-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
     .dialog-head h3 { margin: 0; font-size: 18px; }
     .dialog-actions { justify-content: flex-end; margin-top: 20px; }
-    .about-links { display: flex; gap: 12px; flex-wrap: wrap; margin: 16px 0; }
-    .about-links a { color: #b5bfff; }
-    .project-links summary { color: var(--text-secondary); cursor: pointer; padding-block: 8px; }
     .pagination-container { padding: 12px 20px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; border-top: 1px solid var(--border-color); color: #a9b6c9; font-size: 13px; }
     .page-buttons { display: flex; align-items: center; gap: 6px; }
     .badge {
@@ -4341,12 +4244,12 @@ INDEX_HTML = r"""<!doctype html>
     <div class="dropdown" id="admin_menu">
       <button id="admin_btn" type="button" aria-expanded="false" aria-controls="admin_dropdown">管理 <span aria-hidden="true">⌄</span></button>
       <div id="admin_dropdown" class="dropdown-content" hidden>
-        <button type="button" onclick="openNetworkModal()">代理与路由</button>
+        <button type="button" onclick="openNetworkModal()">代理路由</button>
         <button type="button" onclick="openScopeModal()">订阅范围</button>
         <button type="button" onclick="openGatewayModal()">网关自检</button>
         <button type="button" onclick="openLogsModal()">运行日志</button>
-        <button type="button" onclick="openCredentialsModal()">登录与安全</button>
-        <button type="button" onclick="showModal('about_modal');refreshUpdateStatus()">版本与帮助</button>
+        <button type="button" onclick="openCredentialsModal()">登录安全</button>
+        <button type="button" onclick="showModal('about_modal');refreshUpdateStatus()">版本更新</button>
         <button type="button" onclick="logoutAdmin()">退出登录</button>
       </div>
     </div>
@@ -4592,7 +4495,7 @@ INDEX_HTML = r"""<!doctype html>
 
   <div id="about_modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="about_title" aria-hidden="true">
     <div class="modal-content" tabindex="-1">
-      <div class="dialog-head"><h3 id="about_title">版本与帮助</h3><button type="button" onclick="hideModal('about_modal')">关闭</button></div>
+      <div class="dialog-head"><h3 id="about_title">版本更新</h3><button type="button" onclick="hideModal('about_modal')">关闭</button></div>
       <div class="version-current"><strong id="current_version_label">AimiliVPN</strong><div id="deployment_mode_label" class="version-current-meta"></div></div>
       <div class="about-actions">
         <button type="button" id="btn_check_update" class="about-link-btn">检查更新</button>
@@ -5375,7 +5278,7 @@ function openChannelNodePicker(index) {
   showModal("channel_node_modal", "#channel_node_list button");
 }
 
-// 「管理 → 代理与路由」里选定的 IP 出站类型，通道节点选择弹窗必须遵守，否则会被服务端拒绝连接。
+// 「管理 → 代理路由」里选定的 IP 出站类型，通道节点选择弹窗必须遵守，否则会被服务端拒绝连接。
 function currentRoutingIpType() {
   const value = state && state.routing_ip_type ? String(state.routing_ip_type) : "all";
   return value === "residential" || value === "hosting" ? value : "all";
@@ -5434,7 +5337,7 @@ function renderChannelNodePicker() {
     } else if (ipTypeMode === "all") {
       empty.textContent = "暂无可用节点（可能都在被其他通道占用或已被过滤），请稍后再试。";
     } else {
-      empty.textContent = `当前只显示${routingIpTypeLabel()}节点，暂无符合的出站节点；如需全部节点，请在「管理 → 代理与路由」把 IP 出站类型改为「全部」。`;
+      empty.textContent = `当前只显示${routingIpTypeLabel()}节点，暂无符合的出站节点；如需全部节点，请在「管理 → 代理路由」把 IP 出站类型改为「全部」。`;
     }
     box.appendChild(empty);
     return;

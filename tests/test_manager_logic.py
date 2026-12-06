@@ -946,6 +946,15 @@ class ManagerLogicTests(unittest.TestCase):
         self.assertIn('id="deployment_mode_label"', manager.INDEX_HTML)
         self.assertNotIn("更新通道 main", manager.INDEX_HTML)
 
+    def test_menu_labels_renamed_and_dead_css_removed(self) -> None:
+        html = manager.INDEX_HTML
+        for label in ("代理路由", "登录安全", "版本更新"):
+            self.assertIn(f">{label}</button>", html)
+        for old in ("代理与路由", "登录与安全", "版本与帮助"):
+            self.assertNotIn(old, html)
+        for dead in ("vps-links", "vps-item", "vps-btn", "vps-tag", "forum-link", "about-links", "project-links"):
+            self.assertNotIn(dead, html)
+
     def test_latency_badges_and_detail_rows(self) -> None:
         # A2：实测 / 公示 双口径角标
         self.assertIn('<span class="latency-source">实测</span>', manager.INDEX_HTML)

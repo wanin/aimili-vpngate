@@ -1,30 +1,39 @@
-# AimiliVPN V2.2.6 版本检查改为公开仓库
+# AimiliVPN V2.2.7 安全与轮询修复
 
-版本检查与在线升级不再需要任何 Token。仓库是公开的，直接读 Release 就行；要更新时把仓库切 public，升完想切回 private 也不影响已经装好的版本。
+这一版处理四项审计问题：升级接口不校验版本号、登录限速把管理员锁在门外、会话只存在内存、节点轮询每次全量下发。
 
-## 检查更新不再读凭据
+## 升级接口必须校验版本号
 
-- 删掉 `vpngate_data/github_settings.json` 这条通路，以及 `GITHUB_TOKEN` / `GH_TOKEN` 环境变量回退。代码里不再拼 `Authorization` 头，请求就是一个普通匿名请求。
-- 删掉写入 Token 的 `/api/github_token` 接口，面板上也没有任何地方再提示「写只读 Token」。
-- `update_check` 的三个函数去掉了 `token` 参数：`check_latest_release(repo, current_version)`、`list_release_assets(repo)`、`download_asset(asset_url, dest)`。
+- `/api/apply_update` 现在要求版本号符合 `x.y.z`，空串、乱码直接 400。
+- 服务端自己向 GitHub 查一次最新 Release，确认请求的版本等于最新版、且高于当前版本，否则 409 并说明原因。前端传什么不再直接进入更新流程。
+- 执行升级要求 10 分钟内重新验证过身份（`recent`），避免页面被诱导点击就让全网掉线。
 
-## 私有仓库的提示改成人话
+## 登录限速不再锁住管理员
 
-命中 404 时提示：
+- 以前是先占额度再验密码，锁定期内输对密码也返回 429。现在先验凭据：密码正确就放行并清零计数，只有输错才计一次。
+- 429 一定带 `Retry-After`，前端能显示还要等多久。
+- 每 IP 10 次/60 秒之外增加全局 30 次/60 秒上限，慢速爆破也会被压住。
 
-> 仓库为私有或不存在：需要更新时请把 GitHub 仓库设为 public，本功能不需要 Token
+## 会话不再随重启丢失
 
-403/401 时提示「GitHub 拒绝访问：仓库可能为私有，请先设为 public」。不会再让人去找一个已经不存在的配置文件。
+- 会话写入 `vpngate_data/ui_sessions.json`（0600），启动时恢复。
+- 只恢复没过期、且账号密码哈希与当前配置一致的会话；改密码后旧会话自动作废。
+
+## 节点轮询只发变化
+
+- 长轮询超时但内容没变时，返回 `{"revision": "...", "unchanged": true}`，约 54 字节，不再每轮重发全量节点表。
+- 响应体超过 1 KB 且客户端支持时走 gzip：94 个节点的快照从 23 KB 压到 1.6 KB。
+- 前端轮询间隔 150ms → 500ms，收到 `unchanged` 立刻重挂长轮询。
 
 ## 升级说明
 
 面板内「版本更新 → 检查更新 → 立即升级」即可，也可 `sudo ml update`。
 
-从 V2.2.1 及更早版本升级，仍需手动放一次模块再重启：
+本次涉及 `vpngate_manager.py`，若从 V2.2.6 手工升级：
 
 ```bash
 # 上传到安装目录（默认 /opt/aimilivpn）后重启
-vpngate_manager.py  vpn_utils.py  update_check.py  web_update.py
+vpngate_manager.py
 systemctl restart aimilivpn
 ```
 
@@ -36,5 +45,5 @@ curl -fsSL https://github.com/wanin/aimili-vpngate/releases/latest/download/inst
 
 ## 校验
 
-- `python tests/test_manager_logic.py` 共 104 项通过。
-- 实测（无 Token、无代理）：`check_latest_release` 返回 `2.2.5`、`has_update: false`；`list_release_assets` 取到 5 个资产；`download_asset` 下载源码包 394,744 B，`sha256sums.txt` 校验通过。
+- `python tests/test_manager_logic.py` 共 108 项通过（新增 4 项：限速不锁正确密码、会话重启恢复、`unchanged` 短响应、升级版本校验）。
+- 实测 94 节点快照：明文 23,308 B → gzip 1,640 B；`unchanged` 响应 54 B。

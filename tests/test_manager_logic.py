@@ -121,6 +121,7 @@ class ManagerLogicTests(unittest.TestCase):
         manager.background_refill_cancel_event.clear()
         manager.active_sessions.clear()
         manager.login_attempts.clear()
+        manager.login_global_failures.clear()
 
     def tearDown(self) -> None:
         if manager.connection_attempt_lock.locked():
@@ -1494,6 +1495,146 @@ class ManagerLogicTests(unittest.TestCase):
         self.assertNotIn("password", stored)
         self.assertTrue(stored["password_hash"].startswith("pbkdf2-sha256$"))
         self.assertFalse((manager.DATA_DIR / "ui_bootstrap.json").exists())
+
+    def test_login_lockout_never_blocks_correct_password(self) -> None:
+        auth_path = manager.DATA_DIR / "ui_auth.json"
+        cfg = manager.load_ui_config()
+        manager.auth_store.set_password(cfg, "Audit-Pass-42")
+        cfg["username"] = "tester"
+        manager.write_json(auth_path, cfg)
+        wrong = json.dumps({"username": "tester", "password": "nope"})
+        right = json.dumps({"username": "tester", "password": "Audit-Pass-42"})
+        with manager.DualStackHTTPServer(("127.0.0.1", 0), manager.Handler) as server:
+            port = server.server_address[1]
+            path = f"/{cfg['secret_path']}/api/login"
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+            headers = {"Content-Type": "application/json"}
+            try:
+                statuses = []
+                for _ in range(manager.MAX_LOGIN_FAILURES):
+                    conn.request("POST", path, wrong, headers)
+                    response = conn.getresponse()
+                    statuses.append(response.status)
+                    response.read()
+                # 前 9 次是普通失败，第 10 次触顶后立刻转为 429
+                self.assertEqual([403] * (manager.MAX_LOGIN_FAILURES - 1) + [429], statuses)
+                self.assertTrue(manager.login_attempts)
+
+                conn.request("POST", path, wrong, headers)
+                blocked = conn.getresponse()
+                self.assertEqual(429, blocked.status)
+                self.assertIsNotNone(blocked.getheader("Retry-After"))
+                blocked.read()
+
+                # 锁定窗口内输入正确密码依然可以登录，管理员不会被锁在门外
+                conn.request("POST", path, right, headers)
+                allowed = conn.getresponse()
+                self.assertEqual(200, allowed.status)
+                self.assertIn("SameSite=Strict", allowed.getheader("Set-Cookie"))
+                allowed.read()
+                self.assertFalse(manager.login_attempts)
+            finally:
+                conn.close()
+                server.shutdown()
+                worker.join(2)
+
+    def test_sessions_survive_service_restart(self) -> None:
+        cfg = manager.load_ui_config()
+        manager.auth_store.set_password(cfg, "Audit-Pass-42")
+        manager.write_json(manager.DATA_DIR / "ui_auth.json", cfg)
+        manager.active_sessions["keep"] = (time.time() + 3600, cfg["username"], cfg["password_hash"])
+        manager.active_sessions["stale"] = (time.time() - 10, cfg["username"], cfg["password_hash"])
+        manager.save_sessions()
+        stored_path = manager.DATA_DIR / "ui_sessions.json"
+        self.assertTrue(stored_path.exists())
+
+        manager.active_sessions.clear()
+        restored = manager.load_sessions()
+        self.assertEqual(1, restored)
+        self.assertIn("keep", manager.active_sessions)
+        self.assertNotIn("stale", manager.active_sessions)
+
+        # 改过密码后，旧会话不能再被恢复
+        changed = manager.load_ui_config()
+        manager.auth_store.set_password(changed, "Changed-Pass-43")
+        manager.write_json(manager.DATA_DIR / "ui_auth.json", changed)
+        manager.active_sessions.clear()
+        self.assertEqual(0, manager.load_sessions())
+        self.assertEqual({}, manager.active_sessions)
+
+    def test_node_poll_answers_unchanged_with_small_body(self) -> None:
+        self.write_nodes(3)
+        cfg = manager.load_ui_config()
+        manager.auth_store.set_password(cfg, "Audit-Pass-42")
+        manager.write_json(manager.DATA_DIR / "ui_auth.json", cfg)
+        with manager.DualStackHTTPServer(("127.0.0.1", 0), manager.Handler) as server:
+            port = server.server_address[1]
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                data = json.dumps({"username": cfg["username"], "password": "Audit-Pass-42"})
+                conn.request("POST", f"/{cfg['secret_path']}/api/login", data, {"Content-Type": "application/json"})
+                response = conn.getresponse()
+                response.read()
+                self.assertEqual(200, response.status)
+                cookie = response.getheader("Set-Cookie").split(";", 1)[0]
+
+                nodes_path = f"/{cfg['secret_path']}/api/nodes"
+                conn.request("GET", nodes_path, headers={"Cookie": cookie})
+                response = conn.getresponse()
+                full = json.loads(response.read().decode("utf-8"))
+                self.assertTrue(full.get("nodes"))
+
+                with mock.patch.object(manager.node_changes, "wait_for", return_value=False):
+                    conn.request("GET", f"{nodes_path}?after={full['revision']}", headers={"Cookie": cookie})
+                    response = conn.getresponse()
+                    raw = response.read().decode("utf-8")
+                self.assertEqual(200, response.status)
+                body = json.loads(raw)
+                self.assertTrue(body.get("unchanged"))
+                self.assertEqual(full["revision"], body["revision"])
+                self.assertNotIn("nodes", body)
+                self.assertLess(len(raw), 200)
+            finally:
+                conn.close()
+                server.shutdown()
+                worker.join(2)
+
+    def test_apply_update_rejects_empty_or_older_version(self) -> None:
+        cfg = manager.load_ui_config()
+        manager.auth_store.set_password(cfg, "Audit-Pass-42")
+        manager.write_json(manager.DATA_DIR / "ui_auth.json", cfg)
+        with manager.DualStackHTTPServer(("127.0.0.1", 0), manager.Handler) as server:
+            port = server.server_address[1]
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                data = json.dumps({"username": cfg["username"], "password": "Audit-Pass-42"})
+                conn.request("POST", f"/{cfg['secret_path']}/api/login", data, {"Content-Type": "application/json"})
+                response = conn.getresponse()
+                response.read()
+                self.assertEqual(200, response.status)
+                cookie = response.getheader("Set-Cookie").split(";", 1)[0]
+                path = f"/{cfg['secret_path']}/api/apply_update"
+                with mock.patch.object(manager, "start_web_update") as start_mock:
+                    for payload in ({"version": ""}, {"version": "not-a-version"}):
+                        conn.request("POST", path, json.dumps(payload), {"Content-Type": "application/json", "Cookie": cookie})
+                        response = conn.getresponse()
+                        response.read()
+                        self.assertEqual(400, response.status, payload)
+                    conn.request("POST", path, json.dumps({"version": "0.0.1"}), {"Content-Type": "application/json", "Cookie": cookie})
+                    response = conn.getresponse()
+                    response.read()
+                    self.assertEqual(409, response.status)
+                    start_mock.assert_not_called()
+            finally:
+                conn.close()
+                server.shutdown()
+                worker.join(2)
 
     def test_proxy_channel_state_expands_ports_from_base(self) -> None:
         cfg = manager.load_ui_config()

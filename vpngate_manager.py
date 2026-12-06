@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import csv
+import gzip
 import ipaddress
 import json
 import os
@@ -239,7 +240,7 @@ policy_routing_lock = threading.RLock()
 service_stopping = threading.Event()
 service_http_server: ThreadingHTTPServer | None = None
 openvpn_processes: set[subprocess.Popen[str]] = set()
-login_attempts: dict[str, deque[float]] = {}
+login_attempts: dict[str, deque[float]] = {}  # 每个来源 IP 的失败时间戳
 maintenance_lock = threading.Lock()
 connection_attempt_lock = threading.Lock()
 background_refill_lock = threading.Lock()
@@ -248,6 +249,11 @@ background_refill_thread: threading.Thread | None = None
 # Expiration and the credentials in effect at login. External changes by ml
 # invalidate existing sessions just as changes made through the Web UI do.
 active_sessions: dict[str, tuple[float, str, str]] = {}
+# 只记失败。锁定期内输入正确密码依然放行，避免把真正的管理员挡在门外。
+MAX_LOGIN_FAILURES = 10
+MAX_LOGIN_FAILURES_GLOBAL = 30
+LOGIN_WINDOW_SECONDS = 60.0
+login_global_failures: deque[float] = deque()
 active_openvpn_process: subprocess.Popen[str] | None = None
 pending_openvpn_process: subprocess.Popen[str] | None = None
 active_connection_cancel_event: threading.Event | None = None
@@ -304,7 +310,70 @@ def purge_expired_sessions(now: float | None = None) -> int:
         ]
         for token in expired_tokens:
             active_sessions.pop(token, None)
+    if expired_tokens:
+        save_sessions()
     return len(expired_tokens)
+
+UI_SESSIONS_NAME = "ui_sessions.json"
+
+def ui_sessions_path() -> Path:
+    return DATA_DIR / UI_SESSIONS_NAME
+
+def save_sessions() -> None:
+    """把会话落盘，重启（升级/改端口/建服务）后管理员不会被踢下线。"""
+    try:
+        with lock:
+            payload = {token: [exp, user, pwd] for token, (exp, user, pwd) in active_sessions.items()}
+        DATA_DIR.mkdir(exist_ok=True, parents=True)
+        target = ui_sessions_path()
+        fd, name = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
+        tmp = Path(name)
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                json.dump(payload, handle, ensure_ascii=False)
+            tmp.replace(target)
+            try:
+                target.chmod(0o600)
+            except OSError:
+                pass
+        finally:
+            tmp.unlink(missing_ok=True)
+    except (OSError, ValueError) as exc:
+        log_to_json("WARNING", "Web", f"无法保存登录会话：{exc}")
+
+def load_sessions() -> int:
+    """启动时恢复会话；过期的、或与当前账号密码不匹配的一律丢弃。"""
+    try:
+        raw = json.loads(ui_sessions_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(raw, dict):
+        return 0
+    ui_cfg = load_ui_config()
+    current_user = str(ui_cfg.get("username") or "")
+    current_hash = ui_cfg.get("password_hash")
+    now = time.time()
+    restored: dict[str, tuple[float, str, str]] = {}
+    for token, item in raw.items():
+        if not isinstance(token, str) or not isinstance(item, list) or len(item) != 3:
+            continue
+        exp, user, pwd = item
+        try:
+            exp_value = float(exp)
+        except (TypeError, ValueError):
+            continue
+        if exp_value <= now or not current_hash:
+            continue
+        if str(user) != current_user or pwd != current_hash:
+            continue
+        restored[token] = (exp_value, str(user), pwd)
+    with lock:
+        active_sessions.update(restored)
+    return len(restored)
 
 def write_private_text(path: Path, text: str) -> None:
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
@@ -6039,6 +6108,11 @@ async function fetchNodesSnapshot(watch = false) {
 }
 
 function applyNodesSnapshot(data) {
+  if (!data || typeof data !== "object") return false;
+  if (data.unchanged) {
+    if (data.revision) snapshotRevision = data.revision;
+    return false;
+  }
   snapshotRevision = data.revision || "";
   const nextNodes = Array.isArray(data && data.nodes) ? data.nodes : [];
   const nextState = data && data.state ? data.state : {};
@@ -6725,11 +6799,14 @@ async function watchNodes() {
   clearTimeout(watchTimer);
   if (backgroundPollInFlight || !isPageVisible()) return;
   backgroundPollInFlight = true;
-  let delay = 150;
+  let delay = 500;
   try {
     const snapshot = await fetchNodesSnapshot(true);
+    const unchanged = Boolean(snapshot && snapshot.unchanged);
     if (!applyNodesSnapshot(snapshot)) renderScan();
-    if (!snapshotRevision) delay = 1000;
+    // 服务端长轮询超时会回短包，这时可以立刻重新挂上长轮询
+    if (unchanged) delay = 0;
+    else if (!snapshotRevision) delay = 1000;
   } catch (error) {
     setText($("scan_note"), "无法同步节点状态，正在重试…");
     $("scan_note").hidden = false;
@@ -7187,21 +7264,50 @@ def active_node_pinger() -> None:
         time.sleep(10)
 
 
-def reserve_login_attempt(address: str) -> bool:
+def login_retry_after(address: str) -> int:
+    """返回 0 表示现在可以尝试登录；否则返回建议的 Retry-After 秒数。
+
+    只统计失败次数，所以正确的密码永远不会被限速挡住。
+    """
     now = time.monotonic()
     with lock:
         for key in list(login_attempts):
-            if now - login_attempts[key][-1] >= 60:
+            attempts = login_attempts[key]
+            if not attempts or now - attempts[-1] >= LOGIN_WINDOW_SECONDS:
                 del login_attempts[key]
+        while login_global_failures and now - login_global_failures[0] >= LOGIN_WINDOW_SECONDS:
+            login_global_failures.popleft()
+        per_ip = login_attempts.get(address)
+        if per_ip:
+            while per_ip and now - per_ip[0] >= LOGIN_WINDOW_SECONDS:
+                per_ip.popleft()
+            if len(per_ip) >= MAX_LOGIN_FAILURES:
+                return max(1, int(LOGIN_WINDOW_SECONDS - (now - per_ip[0])) + 1)
+        if len(login_global_failures) >= MAX_LOGIN_FAILURES_GLOBAL:
+            return max(1, int(LOGIN_WINDOW_SECONDS - (now - login_global_failures[0])) + 1)
+    return 0
+
+
+def record_login_failure(address: str) -> int:
+    """记一次失败，返回该 IP 窗口内的失败次数。"""
+    now = time.monotonic()
+    with lock:
         if address not in login_attempts and len(login_attempts) >= 1024:
-            return False
+            oldest = min(login_attempts, key=lambda key: login_attempts[key][-1])
+            login_attempts.pop(oldest, None)
         attempts = login_attempts.setdefault(address, deque())
-        while attempts and now - attempts[0] >= 60:
+        while attempts and now - attempts[0] >= LOGIN_WINDOW_SECONDS:
             attempts.popleft()
-        if len(attempts) >= 10:
-            return False
         attempts.append(now)
-        return True
+        login_global_failures.append(now)
+        while len(login_global_failures) > MAX_LOGIN_FAILURES_GLOBAL * 4:
+            login_global_failures.popleft()
+        return len(attempts)
+
+
+def clear_login_failures(address: str) -> None:
+    with lock:
+        login_attempts.pop(address, None)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -7297,16 +7403,26 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         print(f"[{self.log_date_time_string()}] {format % args}", flush=True)
 
-    def send_bytes(self, body: bytes, content_type: str, status: HTTPStatus = HTTPStatus.OK) -> None:
+    def send_bytes(self, body: bytes, content_type: str, status: HTTPStatus = HTTPStatus.OK, headers: dict[str, str] | None = None) -> None:
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for key, value in (headers or {}).items():
+            self.send_header(key, value)
         self.end_headers()
         self.wfile.write(body)
 
-    def send_json(self, data: Any, status: HTTPStatus = HTTPStatus.OK) -> None:
-        self.send_bytes(json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8", status)
+    def send_json(self, data: Any, status: HTTPStatus = HTTPStatus.OK, headers: dict[str, str] | None = None) -> None:
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        extra = dict(headers or {})
+        if len(body) > 1024 and "gzip" in self.headers.get("Accept-Encoding", "").lower():
+            packed = gzip.compress(body, 6)
+            if len(packed) < len(body):
+                body = packed
+                extra["Content-Encoding"] = "gzip"
+                extra.setdefault("Vary", "Accept-Encoding")
+        self.send_bytes(body, "application/json; charset=utf-8", status, extra)
 
     def read_request_body(self, max_bytes: int = 65536) -> bytes:
         length = parse_int(self.headers.get("Content-Length"))
@@ -7355,6 +7471,10 @@ class Handler(BaseHTTPRequestHandler):
                         node_watch_slots.release()
                     if not self.is_authorized():
                         self.send_json({"error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
+                        return
+                    if str(node_revision) == since and not service_stopping.is_set():
+                        # 长轮询超时但内容没变：只回一个几十字节的短包，避免每轮全量下发
+                        self.send_json({"revision": since, "unchanged": True})
                         return
                 revision = str(node_revision)
                 nodes = read_nodes()
@@ -7574,9 +7694,7 @@ class Handler(BaseHTTPRequestHandler):
         
         if effective_path == "/api/login":
             address = self.client_address[0]
-            if not reserve_login_attempt(address):
-                self.send_json({"error": "登录尝试过多，请稍后再试"}, HTTPStatus.TOO_MANY_REQUESTS)
-                return
+            retry_after = login_retry_after(address)
             try:
                 payload = self.read_json_body()
                 input_pwd = str(payload.get("password") or "")
@@ -7588,11 +7706,15 @@ class Handler(BaseHTTPRequestHandler):
                 password_matches = auth_store.verify_password(ui_cfg, input_pwd)
                 username_matches = secrets.compare_digest(input_uname.encode(), str(expected_uname).encode())
                 if password_matches and username_matches:
+                    # 凭据正确就放行：限速只针对猜错密码的请求，不会把管理员锁在门外
                     token = uuid.uuid4().hex
                     purge_expired_sessions()
+                    clear_login_failures(address)
                     with lock:
-                        login_attempts.pop(address, None)
                         active_sessions[token] = (time.time() + UI_SESSION_TTL_SECONDS, expected_uname, ui_cfg["password_hash"])
+                    save_sessions()
+                    if retry_after:
+                        log_to_json("WARNING", "Web", f"来源 {address} 处于登录限速期，但凭据正确，已放行")
                     try:
                         (DATA_DIR / "ui_bootstrap.json").unlink(missing_ok=True)
                     except OSError:
@@ -7608,8 +7730,27 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header("Set-Cookie", f"session={token}; Path={cookie_path}; HttpOnly; SameSite=Strict; Max-Age={UI_SESSION_TTL_SECONDS}{secure}")
                     self.end_headers()
                     self.wfile.write(body)
+                elif retry_after:
+                    # 已经在限速窗口内：不再校验，也不再计数，直接告知多久后重试
+                    self.send_json(
+                        {"ok": False, "error": f"登录失败次数过多，请 {retry_after} 秒后再试"},
+                        HTTPStatus.TOO_MANY_REQUESTS,
+                        {"Retry-After": str(retry_after)},
+                    )
                 else:
-                    self.send_json({"ok": False, "error": "用户名或密码不正确，请重新输入"}, HTTPStatus.FORBIDDEN)
+                    failures = record_login_failure(address)
+                    if failures >= MAX_LOGIN_FAILURES:
+                        wait = login_retry_after(address) or int(LOGIN_WINDOW_SECONDS)
+                        self.send_json(
+                            {"ok": False, "error": f"登录失败次数过多，请 {wait} 秒后再试"},
+                            HTTPStatus.TOO_MANY_REQUESTS,
+                            {"Retry-After": str(wait)},
+                        )
+                    else:
+                        self.send_json(
+                            {"ok": False, "error": "用户名或密码不正确，请重新输入", "attempts_left": MAX_LOGIN_FAILURES - failures},
+                            HTTPStatus.FORBIDDEN,
+                        )
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
             return
@@ -7628,6 +7769,7 @@ class Handler(BaseHTTPRequestHandler):
                 if session_token:
                     with lock:
                         active_sessions.pop(session_token, None)
+                    save_sessions()
                 secret_path = self.get_secret_path()
                 cookie_path = f"/{secret_path}/" if secret_path else "/"
                 body = json.dumps({"ok": True}).encode("utf-8")
@@ -7654,12 +7796,41 @@ class Handler(BaseHTTPRequestHandler):
                     HTTPStatus.BAD_REQUEST,
                 )
                 return
+            if not self.is_authorized(recent=True):
+                self.send_json({"ok": False, "error": "请重新登录后在 10 分钟内再执行在线升级"}, HTTPStatus.FORBIDDEN)
+                return
             try:
                 payload = self.read_json_body()
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
                 return
-            expected = str(payload.get("version") or "").strip()
+            expected = str(payload.get("version") or "").strip().lstrip("vV")
+            target = update_check.version_tuple(expected)
+            if target is None:
+                self.send_json({"ok": False, "error": "版本号格式无效，请刷新页面后重试"}, HTTPStatus.BAD_REQUEST)
+                return
+            current = update_check.version_tuple(APP_VERSION)
+            if current is not None and target <= current:
+                self.send_json(
+                    {"ok": False, "error": f"目标版本 {'.'.join(map(str, target))} 不高于当前版本 {APP_VERSION}，无需升级"},
+                    HTTPStatus.CONFLICT,
+                )
+                return
+            checked = update_check.check_latest_release(GITHUB_REPOSITORY, APP_VERSION)
+            latest = str(checked.get("latest") or "")
+            if not checked.get("ok") or not latest:
+                self.send_json(
+                    {"ok": False, "error": f"无法确认最新版本：{checked.get('error') or '未知原因'}"},
+                    HTTPStatus.CONFLICT,
+                )
+                return
+            expected = latest
+            if update_check.version_tuple(latest) != target:
+                self.send_json(
+                    {"ok": False, "error": f"版本不一致：请求 {'.'.join(map(str, target))}，最新发布为 {latest}，请刷新页面"},
+                    HTTPStatus.CONFLICT,
+                )
+                return
             result = start_web_update(expected)
             self.send_json(result, HTTPStatus.OK if result.get("ok") else HTTPStatus.CONFLICT)
             return
@@ -8131,6 +8302,9 @@ def main() -> None:
     signal.signal(signal.SIGINT, request_service_stop)
     ensure_dirs()
     cfg = load_ui_config()
+    restored = load_sessions()
+    if restored:
+        log_to_json("INFO", "Web", f"已恢复 {restored} 个登录会话")
     proxy_server.get_proxy_credentials()
     proxy_listener, LOCAL_PROXY_PORT = panel_access.bind_available(
         proxy_server.open_proxy_listener, LOCAL_PROXY_HOST, LOCAL_PROXY_PORT, exclude=(UI_PORT,)

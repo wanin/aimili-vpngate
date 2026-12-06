@@ -1312,6 +1312,50 @@ class ManagerLogicTests(unittest.TestCase):
                     ("JP", "available", 100), ("KR", "testing", 3), ("JP", "available", 5)])]
         self.assertEqual(["5", "3", "2", "4", "1", "0"], [n["id"] for n in manager.sort_all_nodes(rows)])
 
+    def test_channel_used_node_is_not_treated_as_unavailable(self) -> None:
+        """通道正在使用的节点，即使探测写着 unavailable，也要排在最前、且不参与探测。"""
+        rows = self.write_nodes(3)
+        rows[2]["probe_status"] = "unavailable"
+        rows[2]["probe_message"] = "[错误代码 2005] [ERR_OVPN_AUTH_FAILED]"
+        manager.write_json(manager.NODES_FILE, rows)
+
+        class StubChannel:
+            index = 2
+            status = "online"
+            node_id = "node-2"
+            pending_node_id = ""
+            stop_event = threading.Event()
+
+        manager.proxy_channels[2] = StubChannel()
+        ordered = manager.sort_all_nodes(list(rows))
+        self.assertEqual("node-2", ordered[0]["id"])
+
+        probed = []
+        with mock.patch.object(manager, "probe_candidate",
+                               side_effect=lambda n: probed.append(n["id"]) or dict(id=n["id"], probe_status="unavailable")):
+            manager.test_multiple_nodes(["node-0", "node-1", "node-2"], workers=1)
+        self.assertNotIn("node-2", probed)
+        stored = {n["id"]: n for n in manager.read_nodes()}
+        self.assertEqual("unavailable", stored["node-2"]["probe_status"])
+        self.assertEqual("[错误代码 2005] [ERR_OVPN_AUTH_FAILED]", stored["node-2"]["probe_message"])
+
+    def test_channel_connect_marks_node_available_and_localized(self) -> None:
+        rows = self.write_nodes(1)
+        rows[0].update(probe_status="unavailable", probe_message="[错误代码 2005] [ERR_OVPN_AUTH_FAILED]")
+        manager.write_json(manager.NODES_FILE, rows)
+        manager.mark_node_connected_via_channel("node-0", 2, 7930)
+        stored = manager.read_nodes()[0]
+        self.assertEqual("available", stored["probe_status"])
+        self.assertIn("代理通道 #3", stored["probe_message"])
+        self.assertIn("http://", stored["probe_message"])
+
+    def test_dashboard_copy_has_no_english_probe_message(self) -> None:
+        source = Path(manager.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("Active node. HTTP proxy:", source)
+        self.assertIn("主连接正在使用该节点", source)
+        self.assertNotIn('return f"Connected {node_id}"', source)
+
+
     def test_seed_and_fresh_feed_probe_same_candidate_only_once(self) -> None:
         rows = self.write_nodes(3)
         rows[2].update(active=True, probe_status="available")
@@ -1747,6 +1791,72 @@ class ProxyServerConcurrencyTests(unittest.TestCase):
                 target()
 
         self.assertEqual([("first", "first"), ("second", "second")], seen)
+
+
+class UiRegressionTests(unittest.TestCase):
+    """V2.2.5 前端回归：断点、弹窗结构、暗色控件、国旗代码。"""
+
+    def test_channel_row_uses_minmax_and_wider_breakpoint(self) -> None:
+        html = manager.INDEX_HTML
+        self.assertIn("grid-template-columns: minmax(118px, 148px)", html)
+        self.assertNotIn("142px 190px 178px", html)
+        self.assertIn("@media (max-width: 1080px)", html)
+        # 状态列不再逐字折行
+        self.assertIn(".proxy-channel-list .channel-status", html)
+        self.assertIn("text-overflow: ellipsis", html)
+
+    def test_gateway_modal_has_single_close_button_and_balanced_markup(self) -> None:
+        html = manager.INDEX_HTML
+        start = html.index('<div id="gateway_modal"')
+        end = html.index('<div id="logs_modal"')
+        block = html[start:end]
+        self.assertEqual(1, block.count('class="dialog-close"'))
+        self.assertNotIn('>关闭</button>\n      </div>\n    </div>\n  </div>\n  <div id="logs_modal"', block)
+        # 底部关闭按钮必须在 modal-content 里：出现后仍要有两个 </div> 收尾
+        self.assertIn('class="btn-secondary" onclick="closeGatewayModal()"', block)
+        self.assertEqual(block.count("<div"), block.count("</div>"))
+
+    def test_every_modal_uses_the_same_close_button(self) -> None:
+        html = manager.INDEX_HTML
+        self.assertNotIn('onclick="hideModal(\'about_modal\')">关闭</button>', html)
+        self.assertGreaterEqual(html.count('class="dialog-close"'), 9)
+        self.assertIn(".dialog-close {", html)
+
+    def test_dark_native_controls_and_flag_codes(self) -> None:
+        html = manager.INDEX_HTML
+        self.assertIn("appearance: none", html)          # 自绘复选框
+        self.assertIn("scrollbar-color", html)           # 深色滚动条
+        self.assertIn("color-scheme: dark", html)
+        self.assertNotIn("127397", html)                 # 不再拼区域指示符 emoji
+        self.assertIn("return /^[A-Z]{2}$/.test(code) ? code : \"\";", html)
+
+    def test_option_group_is_two_by_two(self) -> None:
+        html = manager.INDEX_HTML
+        self.assertIn("grid-template-columns: repeat(2, minmax(0, 1fr))", html)
+        self.assertNotIn("repeat(auto-fit, minmax(110px, 1fr))", html)
+
+    def test_test_proxy_reports_failure_and_retries_proxy_errors(self) -> None:
+        html = manager.INDEX_HTML
+        self.assertIn('id="gateway_probe_status"', html)
+        self.assertIn("setGatewayProbeStatus(e.message", html)
+        self.assertIn("async function fetchPanel(", html)
+        self.assertIn("[400, 502, 503, 504]", html)
+
+    def test_update_check_error_not_double_prefixed(self) -> None:
+        html = manager.INDEX_HTML
+        self.assertNotIn('setUpdateStatus("检查更新失败：" +', html)
+        self.assertIn("反向代理返回了 HTML 错误页", html)
+
+    def test_unavailable_rows_cannot_switch(self) -> None:
+        html = manager.INDEX_HTML
+        self.assertIn('const unavailable = !inUse && status === "unavailable";', html)
+        self.assertIn("channelActionInFlight >= 0 || unavailable", html)
+        self.assertIn("usedByChannel.has(n.id)", html)
+
+    def test_mobile_node_table_turns_into_cards(self) -> None:
+        html = manager.INDEX_HTML
+        self.assertIn("grid-template-areas: \"node node action\" \"state latency action\";", html)
+        self.assertIn("@media (max-width: 560px)", html)
 
 
 if __name__ == "__main__":

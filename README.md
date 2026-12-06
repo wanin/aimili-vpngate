@@ -38,7 +38,7 @@
 AimiliVPN 使用 Python 标准库管理 VPNGate 节点，提供节点获取与检测、连接切换、Web 管理后台，以及共用一个端口的 HTTP、HTTPS 网站代理和 SOCKS5 代理服务。
 
 > [!NOTE]
-> **本仓库 `wanin/aimili-vpngate` 是基于上游 `OpenMili/aimili-vpngate` 的多通道改造版（V2.2.2）**：支持 1-10 条独立代理通道，每条通道各自端口与出口 IP，可单独切换节点、断开重连；V2.2.2 起恢复「检查更新」（走 GitHub Releases，私有仓库可填只读 Token），并明确区分「实测 / 公示」两种延迟口径。改造细节见 [`docs/CHANGES-multi-channel.md`](docs/CHANGES-multi-channel.md)。
+> **本仓库 `wanin/aimili-vpngate` 是基于上游 `OpenMili/aimili-vpngate` 的多通道改造版（V2.2.3）**：支持 1-10 条独立代理通道，每条通道各自端口与出口 IP，可单独切换节点、断开重连；V2.2.3 起可在面板「版本与帮助」里检查更新并一键升级（自动下载、校验、备份、重启），节点延迟明确区分「实测 / 公示」两种口径。改造细节见 [`docs/CHANGES-multi-channel.md`](docs/CHANGES-multi-channel.md)。
 
 | 项目 | 默认值或支持范围 |
 | --- | --- |

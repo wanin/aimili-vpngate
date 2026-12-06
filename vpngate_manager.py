@@ -92,6 +92,7 @@ import vpn_utils
 import proxy_server
 import snapshot_utils
 import update_check
+import web_update
 
 def env_int(name: str, default: int, min_value: int | None = None, max_value: int | None = None) -> int:
     raw = os.environ.get(name)
@@ -1550,13 +1551,16 @@ def handshake_for_node(node: dict[str, Any]) -> tuple[int, float]:
 
 
 def load_github_settings() -> dict[str, str]:
+    token = ""
     try:
         data = json.loads(GITHUB_SETTINGS_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            token = str(data.get("token") or "").strip()
     except (OSError, ValueError):
-        return {"token": ""}
-    if not isinstance(data, dict):
-        return {"token": ""}
-    return {"token": str(data.get("token") or "").strip()}
+        token = ""
+    if not token:
+        token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+    return {"token": token}
 
 
 def save_github_settings(token: str) -> None:
@@ -1572,6 +1576,105 @@ def mask_token(token: str) -> str:
     if len(token) <= 8:
         return "*" * len(token)
     return f"{token[:4]}…{token[-4:]}"
+
+
+web_update_state: dict[str, Any] = {
+    "running": False,
+    "phase": "idle",
+    "message": "尚未升级",
+    "from_version": "",
+    "to_version": "",
+    "error": "",
+    "updated_at": 0.0,
+}
+web_update_lock = threading.Lock()
+LAST_UPDATE_FILE = DATA_DIR / "last_update.json"
+_UPDATE_STATE_FIELDS = ("phase", "message", "from_version", "to_version", "error", "backup", "updated_at")
+
+
+def _persist_update_state(snapshot: dict[str, Any]) -> None:
+    payload = {key: snapshot.get(key) for key in _UPDATE_STATE_FIELDS}
+    try:
+        write_private_text(LAST_UPDATE_FILE, json.dumps(payload, ensure_ascii=False))
+    except OSError:
+        pass
+
+
+def _load_last_update() -> None:
+    try:
+        data = json.loads(LAST_UPDATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(data, dict) or data.get("phase") not in {"done", "failed"}:
+        return
+    for key in _UPDATE_STATE_FIELDS:
+        if data.get(key) is not None:
+            web_update_state[key] = data.get(key)
+    web_update_state["running"] = False
+
+
+def start_web_update(expected_version: str = "") -> dict[str, Any]:
+    """在后台线程里执行面板内升级；返回启动结果。"""
+    with web_update_lock:
+        if web_update_state.get("running"):
+            return {"ok": False, "error": "已有升级任务正在进行，请稍候"}
+        web_update_state.update(
+            {
+                "running": True,
+                "phase": "start",
+                "message": "正在准备升级…",
+                "from_version": APP_VERSION,
+                "to_version": str(expected_version or ""),
+                "error": "",
+                "updated_at": time.time(),
+            }
+        )
+
+    def on_phase(name: str, message: str) -> None:
+        with web_update_lock:
+            web_update_state.update({"phase": name, "message": message, "updated_at": time.time()})
+        log_to_json("INFO", "Update", message)
+
+    def worker() -> None:
+        try:
+            token = load_github_settings().get("token", "")
+            result = web_update.install_release(
+                GITHUB_REPOSITORY, token, ROOT_DIR, DATA_DIR, expected_version, on_phase
+            )
+            message = f"已升级到 V{result.get('to_version')}，服务正在重启，约 10 秒后页面自动刷新"
+            with web_update_lock:
+                web_update_state.update(
+                    {
+                        "running": False,
+                        "phase": "done",
+                        "message": message,
+                        "to_version": str(result.get("to_version") or expected_version),
+                        "error": "",
+                        "backup": str(result.get("backup") or ""),
+                        "updated_at": time.time(),
+                    }
+                )
+                _persist_update_state(dict(web_update_state))
+            log_to_json("INFO", "Update", f"面板内升级完成：V{result.get('from_version')} → V{result.get('to_version')}")
+        except Exception as exc:  # noqa: BLE001 - 任何异常都要反馈到界面
+            with web_update_lock:
+                web_update_state.update(
+                    {
+                        "running": False,
+                        "phase": "failed",
+                        "message": "升级失败，线上文件保持原样",
+                        "error": str(exc),
+                        "updated_at": time.time(),
+                    }
+                )
+                _persist_update_state(dict(web_update_state))
+            log_to_json("ERROR", "Update", f"面板内升级失败：{exc}")
+
+    threading.Thread(target=worker, name="web-update", daemon=True).start()
+    return {"ok": True}
+
+
+_load_last_update()
 
 
 def run_openvpn_until_ready(
@@ -4063,47 +4166,29 @@ INDEX_HTML = r"""<!doctype html>
       background: rgba(244, 63, 94, 0.08);
     }
 
-    .about-links button.about-link-btn {
+    .about-actions {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin: 12px 6px 0;
+    }
+    .about-actions button.about-link-btn {
       border: 1px solid var(--border-color);
       background: rgba(255, 255, 255, 0.04);
       color: #b5bfff;
       font-size: 13px;
-      padding: 4px 10px;
+      padding: 6px 14px;
       border-radius: 6px;
       cursor: pointer;
     }
-    .about-links button.about-link-btn:disabled { opacity: 0.55; cursor: default; }
-
-    .github-token-box {
-      margin: 4px 6px 0;
-      font-size: 12px;
-      color: var(--text-secondary);
+    .about-actions button.about-link-btn.primary {
+      border-color: rgba(99, 102, 241, 0.55);
+      background: var(--primary-gradient);
+      color: #fff;
+      font-weight: 600;
     }
-    .github-token-box summary { cursor: pointer; color: #b5bfff; }
-    .github-token-box p { margin: 8px 0; line-height: 1.55; }
-    .github-token-row { display: flex; gap: 8px; flex-wrap: wrap; }
-    .github-token-row input {
-      flex: 1 1 200px;
-      min-width: 0;
-      height: 32px;
-      padding: 0 10px;
-      border-radius: 6px;
-      border: 1px solid var(--border-color);
-      background: rgba(0, 0, 0, 0.2);
-      color: var(--text-primary);
-      font-size: 12px;
-    }
-    .github-token-row button {
-      height: 32px;
-      padding: 0 14px;
-      border-radius: 6px;
-      border: 1px solid var(--border-color);
-      background: rgba(255, 255, 255, 0.04);
-      color: var(--text-primary);
-      font-size: 12px;
-      cursor: pointer;
-    }
-    .github-token-hint { margin-top: 6px; color: var(--text-secondary); }
+    .about-actions button.about-link-btn.primary[hidden] { display: none; }
+    .about-actions button.about-link-btn:disabled { opacity: 0.55; cursor: default; }
     
     /* Modal styles */
     .modal {
@@ -4261,7 +4346,7 @@ INDEX_HTML = r"""<!doctype html>
         <button type="button" onclick="openGatewayModal()">网关自检</button>
         <button type="button" onclick="openLogsModal()">运行日志</button>
         <button type="button" onclick="openCredentialsModal()">登录与安全</button>
-        <button type="button" onclick="showModal('about_modal')">版本与帮助</button>
+        <button type="button" onclick="showModal('about_modal');refreshUpdateStatus()">版本与帮助</button>
         <button type="button" onclick="logoutAdmin()">退出登录</button>
       </div>
     </div>
@@ -4509,51 +4594,11 @@ INDEX_HTML = r"""<!doctype html>
     <div class="modal-content" tabindex="-1">
       <div class="dialog-head"><h3 id="about_title">版本与帮助</h3><button type="button" onclick="hideModal('about_modal')">关闭</button></div>
       <div class="version-current"><strong id="current_version_label">AimiliVPN</strong><div id="deployment_mode_label" class="version-current-meta"></div></div>
-      <div id="update_check_status" class="update-check-status" role="status" hidden></div>
-      <div class="about-links">
+      <div class="about-actions">
         <button type="button" id="btn_check_update" class="about-link-btn">检查更新</button>
-        <a id="source_link" href="https://github.com/wanin/aimili-vpngate/tree/main" target="_blank" rel="noopener noreferrer">项目源码</a>
-        <a id="latest_release_link" href="https://github.com/wanin/aimili-vpngate/releases/latest" target="_blank" rel="noopener noreferrer">正式版下载</a>
-        <a href="https://t.me/arestemple" target="_blank" rel="noopener noreferrer">Telegram</a>
+        <button type="button" id="btn_apply_update" class="about-link-btn primary" hidden>立即升级</button>
       </div>
-      <details class="github-token-box">
-        <summary>私有仓库：GitHub 只读 Token</summary>
-        <p>仓库改为私有后，检查更新、一键安装和 Release 下载都需要带凭据。这里填细粒度 Token，权限只勾 <strong>Contents: Read</strong> 即可；Token 只保存在本机 <code>vpngate_data/github_settings.json</code>（权限 600），不会写入日志和导出。</p>
-        <div class="github-token-row">
-          <input id="github_token_input" type="password" placeholder="github_pat_…" autocomplete="off" spellcheck="false">
-          <button type="button" id="btn_save_github_token">保存</button>
-        </div>
-        <div id="github_token_hint" class="github-token-hint"></div>
-      </details>
-      <details class="project-links"><summary>项目支持与 VPS 推荐</summary>
-      <div class="vps-links">
-        <div class="vps-item">
-          <span class="vps-tag tag-normal">RNVPS (RackNerd) 推荐</span>
-          <span class="vps-desc">超低折扣价格，性价比极高，日常使用实惠方便，海外多机房可选，非常适合普通大众用户。</span>
-          <a href="https://my.racknerd.com/aff.php?aff=18708" target="_blank" rel="noopener noreferrer" class="vps-btn">点击进入官网</a>
-        </div>
-        <div class="vps-item">
-          <span class="vps-tag tag-premium">搬瓦工 (Bandwagon) 推荐</span>
-          <span class="vps-desc">直连三网顶级专线，经典高带宽 CN2 GIA/9929 优化线路，极致速度且超凡稳定，高端用户首选。</span>
-          <a href="https://bandwagonhost.com/aff.php?aff=81790" target="_blank" rel="noopener noreferrer" class="vps-btn">点击进入官网</a>
-        </div>
-      </div>
-      
-      <div class="vps-footer" style="margin-top: 20px;">
-        官方技术支持及优质资源交流论坛：<a href="https://339936.xyz" target="_blank" rel="noopener noreferrer" class="forum-link">339936.xyz</a>
-      </div>
-
-      <div class="vps-footer" style="margin-top: 16px; border-top: 1px solid rgba(255,255,255,0.06); padding-top: 16px; text-align: left; font-size: 13px; color: var(--text-secondary); line-height: 1.6;">
-        <div style="font-weight: bold; color: var(--text-primary); margin-bottom: 4px; display: flex; align-items: center; gap: 6px;">
-          <svg xmlns="http://www.w3.org/2000/svg" style="width:16px; height:16px; color: var(--primary);" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8c1.11 0 2.08.402 2.599 1M12 8V7m0 1v8m0 0v1m0-1c-1.11 0-2.08-.402-2.599-1M21 12a9 9 0 11-18 0 9 9 0 0118 0z" /></svg>
-          🎁 捐赠支持项目开发：
-        </div>
-        <div style="font-family: monospace; background: rgba(0,0,0,0.2); padding: 8px 12px; border-radius: 6px; margin-top: 6px; word-break: break-all; select-all: true;">
-          <span style="color: var(--primary); font-weight: bold;">BNB (BSC):</span> 0xB6d78c42CEB0687A31B8cfEBE4b51b6eB8953C17<br>
-          <span style="color: var(--primary); font-weight: bold;">TRX (TRC20):</span> TSdzCW6JvsrqcppodYjhSrku4mYmDJ9pxf
-        </div>
-      </div>
-      </details>
+      <div id="update_check_status" class="update-check-status" role="status" hidden></div>
     </div>
   </div>
 
@@ -5580,7 +5625,6 @@ function render() {
   setText($("deployment_mode_label"), `${state.deployment_mode_label || "Python 源码"}部署 · 更新命令 ${state.update_command || "ml update"}`);
   renderConnection(nodes.find(n => n.active));
   renderScan();
-  renderTokenHint();
   renderList();
   if (activeModalId === "node_modal") renderNodeDetail();
   if (activeModalId === "node_channel_modal") renderNodeChannelPicker();
@@ -5752,7 +5796,11 @@ function renderNodeDetail() {
 $("detail_favorite").onclick = event => toggleFavorite(detailNodeId, event);
 $("detail_test").onclick = () => testNode(detailNodeId);
 
-// ---- 版本检查与 GitHub 只读 Token ----
+// ---- 版本检查与面板内升级 ----
+let pendingUpdateVersion = "";
+let updatePollTimer = null;
+let updateReloadTimer = null;
+
 function setUpdateStatus(message, kind) {
   const el = $("update_check_status");
   if (!el) return;
@@ -5761,37 +5809,32 @@ function setUpdateStatus(message, kind) {
   setText(el, message || "");
 }
 
-function setTokenHint(text) {
-  const el = $("github_token_hint");
-  if (!el) return;
-  el.dataset.touched = "1";
-  setText(el, text || "");
+function showApplyButton(visible) {
+  const btn = $("btn_apply_update");
+  if (btn) btn.hidden = !visible;
 }
 
-function renderTokenHint() {
-  const el = $("github_token_hint");
-  if (!el || el.dataset.touched) return;
-  setText(el, state.github_token_saved
-    ? `当前已保存 Token（${state.github_token_hint || "已隐藏"}）`
-    : "未配置 Token（私有仓库会返回 404）");
+function stopUpdatePolling() {
+  if (updatePollTimer) { clearInterval(updatePollTimer); updatePollTimer = null; }
 }
 
 async function checkUpdate() {
   const btn = $("btn_check_update");
   if (btn) btn.disabled = true;
+  pendingUpdateVersion = "";
+  showApplyButton(false);
   setUpdateStatus("正在检查 GitHub 最新版本…", "");
   try {
     const response = await fetchWithTimeout("./api/check_update", {}, 15000);
     const result = await readJsonResponse(response, "检查更新失败");
-    setTokenHint(result.token_saved ? `已保存 Token（${result.token_hint}）` : "未配置 Token（私有仓库会返回 404）");
     if (!result.ok) {
       setUpdateStatus(result.error || "检查更新失败", "error");
       return;
     }
     if (result.has_update) {
-      setUpdateStatus(`发现新版本 V${result.latest}（当前 V${result.current}），更新命令：${state.update_command || "ml update"}`, "available");
-      const link = $("latest_release_link");
-      if (link && result.url) link.href = result.url;
+      pendingUpdateVersion = result.latest;
+      setUpdateStatus(`发现新版本 V${result.latest}（当前 V${result.current}）。点「立即升级」在面板内完成更新，服务会自动重启。`, "available");
+      showApplyButton(true);
     } else {
       setUpdateStatus(`已是最新版本 V${result.current}`, "current");
     }
@@ -5802,30 +5845,90 @@ async function checkUpdate() {
   }
 }
 
-async function saveGithubToken() {
-  const input = $("github_token_input");
-  const btn = $("btn_save_github_token");
-  if (!input) return;
-  const token = input.value.trim();
-  if (btn) btn.disabled = true;
+function renderUpdateProgress(status) {
+  if (status.error) {
+    setUpdateStatus(`${status.message || "升级失败"}：${status.error}`, "error");
+    return;
+  }
+  setUpdateStatus(status.message || "处理中…", status.phase === "done" ? "current" : "available");
+}
+
+async function applyUpdate() {
+  if (!pendingUpdateVersion) return;
+  if (!window.confirm(`确认升级到 V${pendingUpdateVersion}？升级期间面板会短暂断开，账号、通道配置与节点数据不受影响。`)) return;
+  const applyBtn = $("btn_apply_update");
+  const checkBtn = $("btn_check_update");
+  if (applyBtn) applyBtn.disabled = true;
+  if (checkBtn) checkBtn.disabled = true;
+  setUpdateStatus("正在启动升级…", "available");
   try {
-    const response = await fetchWithTimeout("./api/github_token", {
+    const response = await fetchWithTimeout("./api/apply_update", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ token })
-    }, 15000);
-    const result = await readJsonResponse(response, "保存 Token 失败");
-    input.value = "";
-    setTokenHint(result.token_saved ? `已保存（${result.token_hint}），可点「检查更新」验证` : "已清除 Token");
+      body: JSON.stringify({ version: pendingUpdateVersion })
+    }, 20000);
+    const result = await readJsonResponse(response, "启动升级失败");
+    if (!result.ok) throw new Error(result.error || "启动升级失败");
+    startUpdatePolling();
   } catch (error) {
-    setTokenHint("保存失败：" + (error.message || "未知错误"));
-  } finally {
-    if (btn) btn.disabled = false;
+    setUpdateStatus("升级未启动：" + (error.message || "未知错误"), "error");
+    if (applyBtn) applyBtn.disabled = false;
+    if (checkBtn) checkBtn.disabled = false;
   }
 }
 
+function startUpdatePolling() {
+  stopUpdatePolling();
+  const tick = async () => {
+    try {
+      const response = await fetchWithTimeout("./api/update_status", {}, 8000);
+      const status = await readJsonResponse(response, "读取升级进度失败");
+      renderUpdateProgress(status);
+      if (status.phase === "failed") {
+        stopUpdatePolling();
+        const applyBtn = $("btn_apply_update");
+        const checkBtn = $("btn_check_update");
+        if (applyBtn) applyBtn.disabled = false;
+        if (checkBtn) checkBtn.disabled = false;
+        return;
+      }
+      if (status.phase === "done" || status.phase === "restart") {
+        stopUpdatePolling();
+        clearTimeout(updateReloadTimer);
+        updateReloadTimer = setTimeout(() => window.location.reload(), 12000);
+      }
+    } catch (error) {
+      // 服务重启会短暂断开：继续等，页面稍后自动刷新
+      setUpdateStatus("服务正在重启，页面将在十几秒后自动刷新…", "available");
+    }
+  };
+  tick();
+  updatePollTimer = setInterval(tick, 2000);
+}
+
 $("btn_check_update").onclick = checkUpdate;
-$("btn_save_github_token").onclick = saveGithubToken;
+$("btn_apply_update").onclick = applyUpdate;
+
+async function refreshUpdateStatus() {
+  try {
+    const response = await fetchWithTimeout("./api/update_status", {}, 8000);
+    const status = await readJsonResponse(response, "读取升级状态失败");
+    if (status.running) {
+      renderUpdateProgress(status);
+      startUpdatePolling();
+      return;
+    }
+    if (status.phase === "failed") {
+      setUpdateStatus(`${status.message || "上次升级失败"}：${status.error || ""}`.trim(), "error");
+      return;
+    }
+    if (status.phase === "done" && status.to_version) {
+      setUpdateStatus(`已在 ${new Date((status.updated_at || 0) * 1000).toLocaleString()} 升级到 V${status.to_version}`, "current");
+    }
+  } catch (error) {
+    // 升级状态只是辅助信息，读取失败不打扰用户
+  }
+}
 
 // Hook up page buttons events
 $("btn_first_page").onclick = () => { currentPage = 1; render(); };
@@ -7254,6 +7357,13 @@ class Handler(BaseHTTPRequestHandler):
             result["token_saved"] = bool(settings.get("token"))
             result["token_hint"] = mask_token(settings.get("token", ""))
             self.send_json(result)
+        elif effective_path == "/api/update_status":
+            with web_update_lock:
+                snapshot = dict(web_update_state)
+            snapshot["ok"] = True
+            snapshot["current"] = APP_VERSION
+            snapshot["deployment_mode"] = DEPLOYMENT_MODE
+            self.send_json(snapshot)
         elif effective_path.startswith("/configs/"):
             filename = urllib.parse.unquote(effective_path.removeprefix("/configs/"))
             with lock:
@@ -7492,6 +7602,23 @@ class Handler(BaseHTTPRequestHandler):
 
         if not self.is_authorized():
             self.send_json({"error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
+            return
+
+        if effective_path == "/api/apply_update":
+            if DEPLOYMENT_MODE == "docker":
+                self.send_json(
+                    {"ok": False, "error": "Docker 部署请执行 docker compose pull && docker compose up -d"},
+                    HTTPStatus.BAD_REQUEST,
+                )
+                return
+            try:
+                payload = self.read_json_body()
+            except Exception as exc:
+                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            expected = str(payload.get("version") or "").strip()
+            result = start_web_update(expected)
+            self.send_json(result, HTTPStatus.OK if result.get("ok") else HTTPStatus.CONFLICT)
             return
 
         if effective_path == "/api/github_token":

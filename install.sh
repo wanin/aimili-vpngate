@@ -169,7 +169,7 @@ if [ -f "${INSTALL_DIR}/.local_dev" ]; then
     fi
     local_dev=1
 fi
-app_files=(VERSION README.md LICENSE install.sh vpngate_manager.py vpn_utils.py proxy_server.py snapshot_utils.py auth_store.py release_utils.py panel_access.py update_check.py)
+app_files=(VERSION README.md LICENSE install.sh vpngate_manager.py vpn_utils.py proxy_server.py snapshot_utils.py auth_store.py release_utils.py panel_access.py update_check.py web_update.py)
 for file in "${app_files[@]}" mirror/vpngate.csv mirror/vpngate.meta.json; do
     if [ ! -f "$SOURCE_DIR/$file" ]; then
         echo "缺少 $file。请从同一份发行包中校验并解压后运行安装脚本。" >&2

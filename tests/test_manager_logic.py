@@ -930,13 +930,18 @@ class ManagerLogicTests(unittest.TestCase):
         version = (manager.ROOT_DIR / "VERSION").read_text(encoding="utf-8").strip()
         self.assertEqual(version, manager.APP_VERSION)
         self.assertEqual(f"V{version} 正式版", manager.APP_VERSION_LABEL)
-        # A1: 版本页提供「检查更新」（走 GitHub Releases + 可选只读 Token）
+        # 版本页只保留「检查更新 / 立即升级」，外链与推广区已移除
         self.assertIn('id="btn_check_update"', manager.INDEX_HTML)
+        self.assertIn('id="btn_apply_update"', manager.INDEX_HTML)
         self.assertIn("/api/check_update", manager.INDEX_HTML)
-        self.assertIn('id="btn_save_github_token"', manager.INDEX_HTML)
+        self.assertIn("/api/apply_update", manager.INDEX_HTML)
+        self.assertNotIn("btn_save_github_token", manager.INDEX_HTML)
+        self.assertNotIn("项目源码", manager.INDEX_HTML)
+        self.assertNotIn("正式版下载", manager.INDEX_HTML)
+        self.assertNotIn("t.me/arestemple", manager.INDEX_HTML)
+        self.assertNotIn("项目支持与 VPS 推荐", manager.INDEX_HTML)
+        self.assertNotIn("GitHub 只读 Token", manager.INDEX_HTML)
         self.assertNotIn("/tree/bate", manager.INDEX_HTML)
-        self.assertIn("/tree/main", manager.INDEX_HTML)
-        self.assertIn("/releases/latest", manager.INDEX_HTML)
         self.assertNotIn(">测试版<", manager.INDEX_HTML)
         self.assertIn('id="deployment_mode_label"', manager.INDEX_HTML)
         self.assertNotIn("更新通道 main", manager.INDEX_HTML)
@@ -969,6 +974,58 @@ class ManagerLogicTests(unittest.TestCase):
         self.assertEqual("*****", manager.mask_token("short"))
         self.assertEqual("ghp_…cdef", manager.mask_token("ghp_1234567890abcdef"))
         self.assertEqual("", manager.mask_token(""))
+
+    def test_web_update_covers_all_shipped_modules(self) -> None:
+        import update_check
+        import web_update
+
+        for name in ("web_update.py", "update_check.py", "vpngate_manager.py", "panel_access.py"):
+            self.assertIn(name, web_update.UPDATE_FILES)
+        # 发行包、Docker 镜像、安装脚本都必须带上两个新模块
+        self.assertIn("web_update.py", build_release_archives.RELEASE_FILES)
+        self.assertIn("update_check.py", build_release_archives.RELEASE_FILES)
+        dockerfile = (manager.ROOT_DIR / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("web_update.py", dockerfile)
+        self.assertIn("update_check.py", dockerfile)
+        install_text = (manager.ROOT_DIR / "install.sh").read_text(encoding="utf-8")
+        self.assertIn("web_update.py", install_text)
+        self.assertIn("/api/update_status", manager.INDEX_HTML)
+        self.assertIn("/api/apply_update", manager.INDEX_HTML)
+        self.assertTrue(hasattr(update_check, "download_asset"))
+        self.assertTrue(hasattr(update_check, "verify_checksums"))
+
+    def test_web_update_rejects_unsafe_archive(self) -> None:
+        import io
+        import tarfile
+        import web_update
+
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            archive = tmp / "bad.tar.gz"
+            with tarfile.open(archive, "w:gz") as handle:
+                info = tarfile.TarInfo("../evil.py")
+                info.size = 1
+                handle.addfile(info, io.BytesIO(b"x"))
+            with self.assertRaises(web_update.UpdateError):
+                web_update.extract_archive(archive, tmp / "out")
+            self.assertFalse((tmp / "evil.py").exists())
+
+    def test_checksums_verification(self) -> None:
+        import update_check
+
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            payload = tmp / "aimilivpn-v9.9.9-linux-source.tar.gz"
+            payload.write_bytes(b"hello")
+            digest = hashlib.sha256(b"hello").hexdigest()
+            checksums = tmp / "sha256sums.txt"
+            checksums.write_text(f"{digest}  {payload.name}\n", encoding="utf-8")
+            ok, error = update_check.verify_checksums(checksums, payload.name, update_check.sha256_file(payload))
+            self.assertTrue(ok, error)
+            ok, _ = update_check.verify_checksums(checksums, payload.name, "0" * 64)
+            self.assertFalse(ok)
+            ok, _ = update_check.verify_checksums(checksums, "other.tar.gz", digest)
+            self.assertFalse(ok)
 
     def test_installer_updates_only_from_verified_release(self) -> None:
         install_text = (manager.ROOT_DIR / "install.sh").read_text(encoding="utf-8")

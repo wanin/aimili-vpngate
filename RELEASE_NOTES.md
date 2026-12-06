@@ -1,53 +1,38 @@
-# AimiliVPN V2.2.2 延迟口径与版本检查
+# AimiliVPN V2.2.3 面板内一键升级
 
-V2.2.1 之后的一次聚焦修正：把「延迟」这个最容易误判的数字拆开说清楚，把「版本」这件事从手改源码变成面板可查。
+V2.2.2 修的是「看得准」，这一版修的是「升得动」：把版本页收干净，只留两个动作，检查更新和立即升级，升级不再需要登录服务器敲命令。
 
-## 节点延迟不再骗人
+## 面板内直接升级
 
-- **不可用节点不再显示好看的历史延迟**：探测失败、检测中、尚未检测的节点统一显示灰色「—」，鼠标悬停提示「延迟为探测时点值，不代表可连接」。此前失败节点仍挂着上一次的低延迟数字，选谁谁不好用。
-- **已连接节点不再显示「-」**：主连接与各附加通道会按当前出口给出实测值，取不到才显示灰色「—」，不再出现空值占位。
-- **双口径角标**：本机探测值后标「实测」，VPNGate 官方公示值保留 `~` 前缀并标「公示」，tooltip 写明「非本机探测」。列表底部提示压缩为一句规则，不再靠猜。
+- 「版本与帮助」里检查到新版本后，出现「立即升级」按钮：下载正式 Release 源码包 → 校验 SHA-256 → 解压 → 语法自检 → 备份当前版本 → 替换文件 → 自动重启服务，全程在面板里完成。
+- 升级过程实时回显阶段与文字进度（获取清单 / 下载 / 校验 / 解压 / 备份 / 替换 / 重启），重启阶段页面会自动刷新。
+- 替换前把当前文件备份到 `vpngate_data/update_backup/v<旧版本>-<时间>/`，`vpngate_data` 里的账号、通道、节点数据完全不参与替换。
+- 校验不过、包结构异常或语法检查不通过时直接中止，线上文件保持原样；失败原因写进面板状态和服务日志。
+- 只有通过校验的正式 Release 才会被采用；Docker 部署仍提示用 `docker compose pull`，面板不接管镜像。
 
-## 节点详情拆成两行
+## 版本页精简
 
-- `网络延迟 RTT`：当前出口探测的往返时延，单位毫秒。
-- `OpenVPN 握手`：从发起连接到隧道就绪的耗时，单位毫秒，连接成功时记录并缓存，未记录时显示「—（本次连接未记录）」。
+- 移除「项目源码」「正式版下载」「Telegram」「私有仓库 Token」「项目支持与 VPS 推荐」五块内容，弹窗只保留版本号、部署方式、检查更新与升级进度。
+- 私有仓库改用配置文件带凭据：在 `vpngate_data/github_settings.json` 写入 `{"token": "github_pat_xxx"}`（权限 600，只勾 Contents: Read），也支持环境变量 `GITHUB_TOKEN`。检查更新与在线升级共用这份凭据。
 
-两个数字含义不同，不再合并为一行「本机实测」。
+## 延迟与本地化（沿用 V2.2.2）
 
-## 国家与地区名本地化
-
-- 内置完整 ISO 3166-1 国家代码中文表（249 项），并扩充 60 余条地区别名映射；前端在表外自动回退浏览器 `Intl.DisplayNames`。节点申报国家、IP 归属地不再中英混排。
-- 已知局限：州 / 市级（如 Georgia、Atlanta）仍保留英文原名。
-
-## 版本页恢复「检查更新」
-
-- 面板「版本与帮助」新增「检查更新」，直接查 GitHub Releases 最新 tag 与本地 `VERSION` 比对，返回「已是最新 / 发现新版本（含更新命令）/ 无法检查」三种结果，网络异常只提示不红屏。
-- 仓库为私有时，同一弹窗内可填**只读 Token**（细粒度 PAT，权限只勾 Contents: Read）。Token 保存在 `vpngate_data/github_settings.json`（权限 600），页面仅回显 `ghp_…cdef` 形式掩码，不写日志、不随导出泄露。
-- 错误原因直说：`401/403` 提示「Token 无效或权限不足」，`404` 提示「仓库为私有或不存在」，限流与网络超时分别提示。
-- 版本页的项目源码、正式版下载链接改由后端配置驱动，底部标注改为实际更新命令（源码版 `ml update`，Docker 版 `docker compose pull && docker compose up -d`）。
+- 不可用、检测中节点显示灰色「—」，不再出现“历史延迟很漂亮但连不上”。
+- 实测值标「实测」，VPNGate 官方值标「公示」并加 `~` 前缀，tooltip 注明非本机探测。
+- 节点详情拆「网络延迟 RTT」与「OpenVPN 握手」两行，握手耗时在连接成功时记录。
+- 国家与地区名完成中文映射（ISO 3166-1 全表 249 项）。
 
 ## 升级说明
 
-源码部署（本次无配置文件与目录结构变更）：
+从 V2.2.2 起可直接在面板内升级。从 V2.2.1 或更早版本升级，因为需要引入新模块，先手动替换一次：
 
 ```bash
-sudo ml update
-```
-
-或用本 Release 的源码包覆盖 `vpngate_manager.py`、`vpn_utils.py`、`update_check.py` 后重启：
-
-```bash
+# 上传到安装目录（默认 /opt/aimilivpn）
+vpngate_manager.py  vpn_utils.py  update_check.py  web_update.py
 systemctl restart aimilivpn
 ```
 
-Docker 部署：
-
-```bash
-docker compose pull && docker compose up -d
-```
-
-注意：`update_check.py` 是 V2.2.2 新增文件，只替换 `vpngate_manager.py` 会在启动时 `import update_check` 失败。
+之后即可在面板「版本与帮助 → 检查更新 → 立即升级」完成后续升级。
 
 ## 安装
 
@@ -55,11 +40,12 @@ docker compose pull && docker compose up -d
 curl -fsSL https://github.com/wanin/aimili-vpngate/releases/latest/download/install.sh -o aimili.sh && sudo bash aimili.sh
 ```
 
-选择 **1 系统版** 或 **2 Docker 版**。安装器在登录页就绪后显示完整地址、账号和密码。
+选择 **1 系统版** 或 **2 Docker 版**。
 
 ## 校验
 
-- `python -m unittest discover -s tests` 共 87 项通过（新增延迟角标、详情行、版本检查、Token 掩码用例）。
+- `python -m unittest discover -s tests` 共 90 项通过（新增在线升级：安装包路径校验、SHA-256 校验、发行包与镜像文件清单覆盖）。
 - `py_compile` 全量通过；前端两段内联脚本 `node --check` 通过。
+- 用真实 Release 资产跑通下载与 sha256 校验，用本地构建的源码包跑通解压、语法自检、备份、替换。
 
 多通道改造细节与历史实测记录见 [`docs/CHANGES-multi-channel.md`](docs/CHANGES-multi-channel.md)。

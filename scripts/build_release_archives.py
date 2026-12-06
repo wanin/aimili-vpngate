@@ -24,6 +24,7 @@ RELEASE_FILES = [
     "panel_access.py",
     "release_utils.py",
     "update_check.py",
+    "web_update.py",
     "Dockerfile",
     "compose.yaml",
 ]

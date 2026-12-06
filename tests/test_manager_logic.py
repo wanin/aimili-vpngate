@@ -406,7 +406,7 @@ class ManagerLogicTests(unittest.TestCase):
             node = {"ip": ip}
             manager.vpn_utils.enrich_ip_info([node])
         self.assertIn("/12322/aggregated.json", provider.call_args.args[0].full_url)
-        self.assertEqual(("Free SAS", "France", "residential", "medium"),
+        self.assertEqual(("Free SAS", "法国", "residential", "medium"),
                          (node["owner"], node["location"], node["ip_type"], node["ip_type_confidence"]))
         self.assertEqual(["ipapi.is", "ipverse/as-ip-blocks"], node["ip_type_sources"])
 
@@ -930,13 +930,45 @@ class ManagerLogicTests(unittest.TestCase):
         version = (manager.ROOT_DIR / "VERSION").read_text(encoding="utf-8").strip()
         self.assertEqual(version, manager.APP_VERSION)
         self.assertEqual(f"V{version} 正式版", manager.APP_VERSION_LABEL)
-        self.assertNotIn("检测更新", manager.INDEX_HTML)
-        self.assertNotIn("/api/check_update", manager.INDEX_HTML)
+        # A1: 版本页提供「检查更新」（走 GitHub Releases + 可选只读 Token）
+        self.assertIn('id="btn_check_update"', manager.INDEX_HTML)
+        self.assertIn("/api/check_update", manager.INDEX_HTML)
+        self.assertIn('id="btn_save_github_token"', manager.INDEX_HTML)
+        self.assertNotIn("/tree/bate", manager.INDEX_HTML)
         self.assertIn("/tree/main", manager.INDEX_HTML)
         self.assertIn("/releases/latest", manager.INDEX_HTML)
-        self.assertNotIn("/tree/bate", manager.INDEX_HTML)
         self.assertNotIn(">测试版<", manager.INDEX_HTML)
         self.assertIn('id="deployment_mode_label"', manager.INDEX_HTML)
+        self.assertNotIn("更新通道 main", manager.INDEX_HTML)
+
+    def test_latency_badges_and_detail_rows(self) -> None:
+        # A2：实测 / 公示 双口径角标
+        self.assertIn('<span class="latency-source">实测</span>', manager.INDEX_HTML)
+        self.assertIn('<span class="latency-source">公示</span>', manager.INDEX_HTML)
+        self.assertIn("非本机探测", manager.INDEX_HTML)
+        # A3：详情页拆「网络延迟 RTT / OpenVPN 握手」
+        self.assertIn('["网络延迟 RTT", rttText]', manager.INDEX_HTML)
+        self.assertIn('["OpenVPN 握手", handshakeText]', manager.INDEX_HTML)
+
+    def test_update_check_module(self) -> None:
+        import update_check
+
+        self.assertEqual((2, 2, 1), update_check.version_tuple("2.2.1"))
+        self.assertEqual((2, 2, 1), update_check.version_tuple("v2.2.1"))
+        self.assertIsNone(update_check.version_tuple("main"))
+        self.assertIsNone(update_check.version_tuple("2.2"))
+
+    def test_update_check_rejects_bad_repo(self) -> None:
+        import update_check
+
+        result = update_check.check_latest_release("not a repo", "2.2.1")
+        self.assertFalse(result["ok"])
+        self.assertEqual("bad_repo", result["reason"])
+
+    def test_github_token_helpers(self) -> None:
+        self.assertEqual("*****", manager.mask_token("short"))
+        self.assertEqual("ghp_…cdef", manager.mask_token("ghp_1234567890abcdef"))
+        self.assertEqual("", manager.mask_token(""))
 
     def test_installer_updates_only_from_verified_release(self) -> None:
         install_text = (manager.ROOT_DIR / "install.sh").read_text(encoding="utf-8")
@@ -1517,6 +1549,27 @@ class ManagerLogicTests(unittest.TestCase):
             self.assertNotIn(free_index, (1, 2))
         finally:
             manager.release_test_index(free_index)
+
+
+class CountryLocalizationTests(unittest.TestCase):
+    def test_country_to_zh_prefers_iso_code(self) -> None:
+        utils = manager.vpn_utils
+        self.assertEqual("秘鲁", utils.country_to_zh("Peru", "PE"))
+        self.assertEqual("秘鲁", utils.country_to_zh("", "PE"))
+        self.assertEqual("委内瑞拉", utils.country_to_zh("Venezuela", ""))
+        self.assertEqual("美国", utils.country_to_zh("United States", "US"))
+        self.assertEqual("韩国", utils.country_to_zh("Korea Republic of", "KR"))
+        self.assertEqual("美国", utils.country_to_zh("美国", "US"))
+
+    def test_localize_location_replaces_country_segment(self) -> None:
+        utils = manager.vpn_utils
+        self.assertEqual("美国 · Georgia · Atlanta", utils.localize_location("United States · Georgia · Atlanta", "US"))
+        self.assertEqual("秘鲁 · Lima", utils.localize_location("Peru  Lima", "PE"))
+        self.assertEqual("日本 · 东京", utils.localize_location("日本 · 东京", "JP"))
+
+    def test_row_to_node_uses_iso_code_for_chinese_name(self) -> None:
+        node = manager.row_to_node({"IP": "1.2.3.4", "CountryShort": "PE", "CountryLong": "Peru"}, "remote 1.2.3.4 443")
+        self.assertEqual("秘鲁", node["country"])
 
 
 class ProxyServerConcurrencyTests(unittest.TestCase):

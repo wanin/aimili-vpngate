@@ -91,6 +91,7 @@ import panel_access
 import vpn_utils
 import proxy_server
 import snapshot_utils
+import update_check
 
 def env_int(name: str, default: int, min_value: int | None = None, max_value: int | None = None) -> int:
     raw = os.environ.get(name)
@@ -226,6 +227,7 @@ BLACKLIST_FILE = DATA_DIR / "blacklist.json"
 API_CACHE_FILE = DATA_DIR / "api_snapshot.csv"
 API_CACHE_META_FILE = DATA_DIR / "api_snapshot.meta.json"
 BUNDLED_SNAPSHOT_FILE = ROOT_DIR / "mirror" / "vpngate.csv"
+GITHUB_SETTINGS_FILE = DATA_DIR / "github_settings.json"
 WEB_LOG_MAX_ENTRIES = 500
 _last_cleanup_time = 0.0
 
@@ -256,6 +258,9 @@ last_active_ping_time = 0.0
 last_active_latency = 0
 consecutive_proxy_failures = 0
 last_proxy_failure_node_id = ""
+# 配置文件名 -> (握手耗时毫秒, 记录时间)。仅用于展示「建链耗时」，不参与选型。
+handshake_stats: dict[str, tuple[int, float]] = {}
+handshake_stats_lock = threading.Lock()
 
 last_collector_heartbeat = 0.0
 last_checker_heartbeat = 0.0
@@ -628,6 +633,9 @@ def get_state() -> dict[str, Any]:
     state["app_version_label"] = APP_VERSION_LABEL
     state["deployment_mode"] = DEPLOYMENT_MODE
     state["deployment_mode_label"] = DEPLOYMENT_MODE_LABEL
+    state["update_command"] = UPDATE_COMMAND
+    state["github_token_saved"] = bool(load_github_settings().get("token"))
+    state["github_token_hint"] = mask_token(load_github_settings().get("token"))
     
     # Pre-populate settings inputs in UI
     ui_cfg = load_ui_config()
@@ -1023,7 +1031,7 @@ def row_to_node(row: dict[str, str], config_text: str) -> dict[str, Any]:
     config_path = CONFIG_DIR / f"{node_id}.ovpn"
     
     country_long = row.get("CountryLong", "")
-    country_zh = vpn_utils.COUNTRY_TRANSLATIONS.get(country_long, vpn_utils.COUNTRY_TRANSLATIONS.get(country_long.strip(), country_long))
+    country_zh = vpn_utils.country_to_zh(country_long, country_short)
     return {
         "id": node_id,
         "country": country_zh,
@@ -1518,6 +1526,54 @@ def update_handshake_status(line_lower: str) -> None:
             set_state(active_node_latency=short_status, last_check_message=detailed_desc)
             break
 
+def remember_handshake(config_file: str, handshake_ms: int) -> None:
+    """记录某个节点配置最近一次成功建链的耗时（毫秒）。"""
+    if handshake_ms <= 0:
+        return
+    key = Path(str(config_file or "")).name
+    if not key:
+        return
+    with handshake_stats_lock:
+        handshake_stats[key] = (int(handshake_ms), time.time())
+        if len(handshake_stats) > 512:
+            for stale_key, _ in sorted(handshake_stats.items(), key=lambda item: item[1][1])[:128]:
+                handshake_stats.pop(stale_key, None)
+
+
+def handshake_for_node(node: dict[str, Any]) -> tuple[int, float]:
+    """返回 (握手耗时毫秒, 记录时间)；没有记录时返回 (0, 0)。"""
+    key = Path(str(node.get("config_file") or "")).name
+    if not key:
+        return 0, 0.0
+    with handshake_stats_lock:
+        return handshake_stats.get(key, (0, 0.0))
+
+
+def load_github_settings() -> dict[str, str]:
+    try:
+        data = json.loads(GITHUB_SETTINGS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"token": ""}
+    if not isinstance(data, dict):
+        return {"token": ""}
+    return {"token": str(data.get("token") or "").strip()}
+
+
+def save_github_settings(token: str) -> None:
+    DATA_DIR.mkdir(exist_ok=True, parents=True)
+    payload = {"token": str(token or "").strip()}
+    write_private_text(GITHUB_SETTINGS_FILE, json.dumps(payload, ensure_ascii=False))
+
+
+def mask_token(token: str) -> str:
+    token = str(token or "")
+    if not token:
+        return ""
+    if len(token) <= 8:
+        return "*" * len(token)
+    return f"{token[:4]}…{token[-4:]}"
+
+
 def run_openvpn_until_ready(
     config_file: str,
     keep_alive: bool,
@@ -1618,7 +1674,9 @@ def run_openvpn_until_ready(
                 message = "连接操作已取消"
             else:
                 ok = True
-                message = f"OpenVPN connected in {int((time.time() - started) * 1000)} ms."
+                handshake_ms = int((time.time() - started) * 1000)
+                message = f"OpenVPN connected in {handshake_ms} ms."
+                remember_handshake(config_file, handshake_ms)
             break
         if "auth_failed" in lower or "authentication failed" in lower:
             message = "AUTH_FAILED"
@@ -2310,9 +2368,8 @@ def matches_routing_ip_type(node: dict[str, Any], mode: str, include_unknown: bo
     return True
 
 
-def normalized_country_name(country: Any) -> str:
-    value = str(country or "").strip()
-    return vpn_utils.COUNTRY_TRANSLATIONS.get(value, value)
+def normalized_country_name(country: Any, code: Any = "") -> str:
+    return vpn_utils.country_to_zh(country, code)
 
 def normalize_routing_country(value: Any, nodes: list[dict[str, Any]] | None = None) -> str:
     target = str(value or "").strip()
@@ -2326,7 +2383,7 @@ def normalize_routing_country(value: Any, nodes: list[dict[str, Any]] | None = N
         code = str(node.get("country_short") or "").strip().upper()
         if not re.fullmatch(r"[A-Z]{2}", code):
             continue
-        if normalized_country_name(node.get("country")).casefold() == normalized_target:
+        if normalized_country_name(node.get("country"), code).casefold() == normalized_target:
             return code
     return target
 
@@ -2340,8 +2397,10 @@ def country_matches(
         return False
     target_upper = target.upper()
     if re.fullmatch(r"[A-Z]{2}", target_upper):
-        return str(node_country_short or "").strip().upper() == target_upper
-    return normalized_country_name(node_country).casefold() == normalized_country_name(target).casefold()
+        if str(node_country_short or "").strip().upper() == target_upper:
+            return True
+        return normalized_country_name(node_country, node_country_short).casefold() == normalized_country_name(target, target_upper).casefold()
+    return normalized_country_name(node_country, node_country_short).casefold() == normalized_country_name(target).casefold()
 
 def probe_priority_key(node: dict[str, Any]) -> tuple[int, int, int, int]:
     ping = parse_int(node.get("ping")) or 999999
@@ -3865,6 +3924,22 @@ INDEX_HTML = r"""<!doctype html>
       opacity: 0.8;
     }
 
+    .latency-muted {
+      background: none;
+      color: var(--text-secondary);
+      font-weight: 500;
+      opacity: 0.65;
+      padding: 2px 2px;
+    }
+
+    .latency-hint {
+      margin: -4px 12px 8px;
+      font-size: 12px;
+      line-height: 1.5;
+      color: var(--text-secondary);
+      opacity: 0.85;
+    }
+
     @media (max-width: 720px) {
       .topbar { height: 52px; }
       main { padding-block: 12px 24px; }
@@ -3987,6 +4062,48 @@ INDEX_HTML = r"""<!doctype html>
       color: #fb7185;
       background: rgba(244, 63, 94, 0.08);
     }
+
+    .about-links button.about-link-btn {
+      border: 1px solid var(--border-color);
+      background: rgba(255, 255, 255, 0.04);
+      color: #b5bfff;
+      font-size: 13px;
+      padding: 4px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .about-links button.about-link-btn:disabled { opacity: 0.55; cursor: default; }
+
+    .github-token-box {
+      margin: 4px 6px 0;
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+    .github-token-box summary { cursor: pointer; color: #b5bfff; }
+    .github-token-box p { margin: 8px 0; line-height: 1.55; }
+    .github-token-row { display: flex; gap: 8px; flex-wrap: wrap; }
+    .github-token-row input {
+      flex: 1 1 200px;
+      min-width: 0;
+      height: 32px;
+      padding: 0 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border-color);
+      background: rgba(0, 0, 0, 0.2);
+      color: var(--text-primary);
+      font-size: 12px;
+    }
+    .github-token-row button {
+      height: 32px;
+      padding: 0 14px;
+      border-radius: 6px;
+      border: 1px solid var(--border-color);
+      background: rgba(255, 255, 255, 0.04);
+      color: var(--text-primary);
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .github-token-hint { margin-top: 6px; color: var(--text-secondary); }
     
     /* Modal styles */
     .modal {
@@ -4195,6 +4312,7 @@ INDEX_HTML = r"""<!doctype html>
       <label class="filter-check"><input id="favorites_only" type="checkbox">只看收藏</label>
       <button id="clear_filters" type="button" class="quiet" hidden>清除筛选</button>
     </div>
+    <p class="latency-hint"><span class="latency-source">实测</span> 为本机探测值，<span class="latency-source">公示</span> 为 VPNGate 官方值；不可用、检测中的节点显示「—」。</p>
     <table class="node-table">
       <caption class="sr-only">节点列表，选择节点名称可查看详情</caption>
       <colgroup><col class="node-col"><col class="state-col"><col class="latency-col"><col></colgroup>
@@ -4393,10 +4511,20 @@ INDEX_HTML = r"""<!doctype html>
       <div class="version-current"><strong id="current_version_label">AimiliVPN</strong><div id="deployment_mode_label" class="version-current-meta"></div></div>
       <div id="update_check_status" class="update-check-status" role="status" hidden></div>
       <div class="about-links">
-        <a href="https://github.com/wanin/aimili-vpngate/tree/main" target="_blank" rel="noopener noreferrer">项目源码</a>
+        <button type="button" id="btn_check_update" class="about-link-btn">检查更新</button>
+        <a id="source_link" href="https://github.com/wanin/aimili-vpngate/tree/main" target="_blank" rel="noopener noreferrer">项目源码</a>
         <a id="latest_release_link" href="https://github.com/wanin/aimili-vpngate/releases/latest" target="_blank" rel="noopener noreferrer">正式版下载</a>
         <a href="https://t.me/arestemple" target="_blank" rel="noopener noreferrer">Telegram</a>
       </div>
+      <details class="github-token-box">
+        <summary>私有仓库：GitHub 只读 Token</summary>
+        <p>仓库改为私有后，检查更新、一键安装和 Release 下载都需要带凭据。这里填细粒度 Token，权限只勾 <strong>Contents: Read</strong> 即可；Token 只保存在本机 <code>vpngate_data/github_settings.json</code>（权限 600），不会写入日志和导出。</p>
+        <div class="github-token-row">
+          <input id="github_token_input" type="password" placeholder="github_pat_…" autocomplete="off" spellcheck="false">
+          <button type="button" id="btn_save_github_token">保存</button>
+        </div>
+        <div id="github_token_hint" class="github-token-hint"></div>
+      </details>
       <details class="project-links"><summary>项目支持与 VPS 推荐</summary>
       <div class="vps-links">
         <div class="vps-item">
@@ -4663,7 +4791,22 @@ function ipTypeLabel(node) {
   return translateIpType(node.ip_type);
 }
 
-const translateCountry = c => {
+let regionNamesZh = null;
+// ISO 3166-1 alpha-2 → 中文名，用浏览器内置区域名表兜住英文国家名（Peru / Venezuela 等）。
+function regionNameZh(code) {
+  const key = String(code || "").trim().toUpperCase();
+  if (!/^[A-Z]{2}$/.test(key)) return "";
+  try {
+    if (!regionNamesZh && typeof Intl !== "undefined" && Intl.DisplayNames) {
+      regionNamesZh = new Intl.DisplayNames(["zh-CN"], { type: "region" });
+    }
+    return regionNamesZh ? (regionNamesZh.of(key) || "") : "";
+  } catch (err) {
+    return "";
+  }
+}
+
+const translateCountry = (c, code) => {
   const dict = {
     "Japan": "日本",
     "Korea Republic of": "韩国",
@@ -4729,9 +4872,81 @@ const translateCountry = c => {
     "Macao": "澳门",
     "Macau": "澳门",
     "Iceland": "冰岛",
-    "Luxembourg": "卢森堡"
+    "Luxembourg": "卢森堡",
+    "Peru": "秘鲁",
+    "Venezuela": "委内瑞拉",
+    "Bolivia": "玻利维亚",
+    "Costa Rica": "哥斯达黎加",
+    "Panama": "巴拿马",
+    "Paraguay": "巴拉圭",
+    "Ecuador": "厄瓜多尔",
+    "Uruguay": "乌拉圭",
+    "Guatemala": "危地马拉",
+    "Honduras": "洪都拉斯",
+    "Nicaragua": "尼加拉瓜",
+    "El Salvador": "萨尔瓦多",
+    "Dominican Republic": "多米尼加",
+    "Puerto Rico": "波多黎各",
+    "Kenya": "肯尼亚",
+    "Nigeria": "尼日利亚",
+    "Ghana": "加纳",
+    "Tanzania": "坦桑尼亚",
+    "Uganda": "乌干达",
+    "Zimbabwe": "津巴布韦",
+    "Zambia": "赞比亚",
+    "Botswana": "博茨瓦纳",
+    "Namibia": "纳米比亚",
+    "Mozambique": "莫桑比克",
+    "Angola": "安哥拉",
+    "Senegal": "塞内加尔",
+    "Cote d'Ivoire": "科特迪瓦",
+    "Morocco": "摩洛哥",
+    "Tunisia": "突尼斯",
+    "Algeria": "阿尔及利亚",
+    "Lebanon": "黎巴嫩",
+    "Jordan": "约旦",
+    "Kuwait": "科威特",
+    "Bahrain": "巴林",
+    "Qatar": "卡塔尔",
+    "Oman": "阿曼",
+    "Yemen": "也门",
+    "Cyprus": "塞浦路斯",
+    "Malta": "马耳他",
+    "Montenegro": "黑山",
+    "Bosnia and Herzegovina": "波黑",
+    "North Macedonia": "北马其顿",
+    "Belarus": "白俄罗斯",
+    "Bulgaria": "保加利亚",
+    "Croatia": "克罗地亚",
+    "Slovenia": "斯洛文尼亚",
+    "Slovakia": "斯洛伐克",
+    "Serbia": "塞尔维亚",
+    "Lithuania": "立陶宛",
+    "Latvia": "拉脱维亚",
+    "Estonia": "爱沙尼亚",
+    "Moldova": "摩尔多瓦",
+    "Albania": "阿尔巴尼亚",
+    "Armenia": "亚美尼亚",
+    "Azerbaijan": "阿塞拜疆",
+    "Uzbekistan": "乌兹别克斯坦",
+    "Kyrgyzstan": "吉尔吉斯斯坦",
+    "Tajikistan": "塔吉克斯坦",
+    "Turkmenistan": "土库曼斯坦",
+    "Nepal": "尼泊尔",
+    "Bangladesh": "孟加拉国",
+    "Pakistan": "巴基斯坦",
+    "Sri Lanka": "斯里兰卡",
+    "Myanmar": "缅甸",
+    "Laos": "老挝",
+    "Brunei": "文莱"
   };
-  return dict[c] || c || "-";
+  const key = String(c || "").trim();
+  if (dict[key]) return dict[key];
+  if (key && !/[\u4e00-\u9fff]/.test(key)) {
+    const zh = regionNameZh(code);
+    if (zh) return zh;
+  }
+  return key || "-";
 };
 
 const translateStatus = s => {
@@ -4754,16 +4969,55 @@ function countryFlag(countryShort) {
     .join("");
 }
 
-function nodeLatencyHtml(node) {
+// 节点当前实际生效的延迟：优先节点自身的实测值；已连接但节点值为 0 时，回落到所在通道的实测延迟。
+function latencyForNode(node, fallbackMs) {
   const measured = Number(node && node.latency_ms) || 0;
+  if (measured > 0) return measured;
+  return Number(fallbackMs) || 0;
+}
+
+// 一条通道最近一次测到的延迟：nodeId -> ms（主连接取 state.proxy_latency_ms）
+function channelLatencyMap() {
+  const map = new Map();
+  (state.proxy_channels || []).forEach(ch => {
+    if (!ch || ch.disabled === true || ch.status === "disabled") return;
+    const id = ch.node_id || "";
+    const ms = Number(ch.latency_ms) || 0;
+    if (id && ms > 0 && !map.has(id)) map.set(id, ms);
+  });
+  return map;
+}
+
+function fallbackLatencyForNode(node, latencyMap) {
+  if (!node) return 0;
+  if (node.active) return Number(state.proxy_latency_ms) || 0;
+  return latencyMap ? (latencyMap.get(node.id) || 0) : 0;
+}
+
+function nodeLatencyHtml(node, fallbackMs) {
+  const status = node && node.active ? "connected" : ((node && node.probe_status) || "not_checked");
+  const measured = latencyForNode(node, fallbackMs);
+  if (status === "connected") {
+    if (measured > 0) {
+      return `<span class="latency-val ${getLatencyClass(measured)}" title="该通道当前实测延迟（ICMP 探测）">${measured} ms<span class="latency-source">实测</span></span>`;
+    }
+    return `<span class="latency-val latency-muted" title="已连接，本轮尚未测到延迟">—</span>`;
+  }
+  // 不可用 / 检测中 / 待检测：不展示「漂亮」的历史延迟，避免误导选型
+  if (status === "unavailable") {
+    return `<span class="latency-val latency-muted" title="延迟为探测时点值，不代表可连接">—</span>`;
+  }
+  if (status === "testing" || status === "not_checked") {
+    return `<span class="latency-val latency-muted" title="本轮尚未完成检测">—</span>`;
+  }
   if (measured > 0) {
-    return `<span class="latency-val ${getLatencyClass(measured)}" title="本机实测延迟">${measured} ms</span>`;
+    return `<span class="latency-val ${getLatencyClass(measured)}" title="本机实测延迟（ICMP 探测）">${measured} ms<span class="latency-source">实测</span></span>`;
   }
   const estimated = Number(node && node.ping) || 0;
   if (estimated > 0) {
-    return `<span class="latency-val latency-estimated" title="VPNGate 官方公示值，仅供参考、非本机实测">~${estimated} ms<span class="latency-source">预估</span></span>`;
+    return `<span class="latency-val latency-estimated" title="VPNGate 公示值，非本机探测">~${estimated} ms<span class="latency-source">公示</span></span>`;
   }
-  return "-";
+  return `<span class="latency-val latency-muted">—</span>`;
 }
 
 function updateCountryFilterLabel() {
@@ -4781,7 +5035,7 @@ function updateCountryFilter() {
     if (!/^[A-Z]{2}$/.test(code)) return;
     const current = countries.get(code) || {
       code,
-      name: translateCountry(node.country) || code,
+      name: translateCountry(node.country, node.country_short) || code,
       count: 0,
     };
     current.count += 1;
@@ -4945,7 +5199,7 @@ function renderConnection(activeNode) {
   }
   $("active_node_card").dataset.tone = tone;
   setText($("connection_status"), title);
-  setText($("connection_node"), tunnelNode ? `${translateCountry(tunnelNode.country)} · ${nodeAddress(tunnelNode)}` : "—");
+  setText($("connection_node"), tunnelNode ? `${translateCountry(tunnelNode.country, tunnelNode.country_short)} · ${nodeAddress(tunnelNode)}` : "—");
   renderProxyChannels();
 }
 
@@ -5003,7 +5257,7 @@ function renderProxyChannels() {
     const status = document.createElement("span");
     status.className = "channel-status";
     const pendingNode = pendingNodeId ? nodes.find(n => n.id === pendingNodeId) : null;
-    const pendingLabel = pendingNode ? translateCountry(pendingNode.country) : "";
+    const pendingLabel = pendingNode ? translateCountry(pendingNode.country, pendingNode.country_short) : "";
     if (disabled) {
       status.textContent = "已手动断开";
     } else if (pendingNodeId) {
@@ -5012,7 +5266,7 @@ function renderProxyChannels() {
       status.textContent = `切换失败：${failure.message}`;
     } else if (viewStatus === "online") {
       const node = nodes.find(n => n.id === ch.node_id);
-      const label = node ? translateCountry(node.country) : (ch.node_id || "已连接");
+      const label = node ? translateCountry(node.country, node.country_short) : (ch.node_id || "已连接");
       status.textContent = [label, ch.latency_ms ? ch.latency_ms + " ms" : ""].filter(Boolean).join(" · ");
     } else if (viewStatus === "connecting") {
       status.textContent = ch.index === 0 ? "正在建立隧道…" : "正在建立独立隧道…";
@@ -5116,7 +5370,7 @@ function renderChannelNodePicker() {
     .sort((a, b) => (parseInt(a.latency_ms, 10) || 999999) - (parseInt(b.latency_ms, 10) || 999999));
   const pool = keyword
     ? candidates.filter(n => {
-        const haystack = `${translateCountry(n.country)} ${n.country || ""} ${n.country_short || ""} ${nodeAddress(n)}`.toLowerCase();
+        const haystack = `${translateCountry(n.country, n.country_short)} ${n.country || ""} ${n.country_short || ""} ${nodeAddress(n)}`.toLowerCase();
         return haystack.indexOf(keyword) >= 0;
       })
     : candidates;
@@ -5146,7 +5400,7 @@ function renderChannelNodePicker() {
     item.className = "channel-picker-item";
     const label = document.createElement("span");
     label.className = "channel-picker-label";
-    label.textContent = `${translateCountry(node.country)} · ${nodeAddress(node)}`;
+    label.textContent = `${translateCountry(node.country, node.country_short)} · ${nodeAddress(node)}`;
     const meta = document.createElement("span");
     meta.className = "channel-picker-meta";
     meta.textContent = node.latency_ms ? node.latency_ms + " ms" : "预估";
@@ -5188,7 +5442,7 @@ function openNodeChannelPicker(nodeId) {
   nodePickerNodeId = nodeId;
   const desc = $("node_channel_modal_desc");
   if (desc) {
-    const label = node ? `${translateCountry(node.country)} · ${nodeAddress(node)}` : nodeId;
+    const label = node ? `${translateCountry(node.country, node.country_short)} · ${nodeAddress(node)}` : nodeId;
     desc.textContent = `${label}：选一条通道把该节点切过去，只有该通道会重建隧道，其他通道与主连接不受影响。`;
   }
   renderNodeChannelPicker();
@@ -5323,9 +5577,10 @@ function renderScan() {
 function render() {
   const versionLabel = state.app_version_label || "AimiliVPN";
   setText($("current_version_label"), versionLabel);
-  setText($("deployment_mode_label"), `${state.deployment_mode_label || "Python 源码"}部署 · 更新通道 main`);
+  setText($("deployment_mode_label"), `${state.deployment_mode_label || "Python 源码"}部署 · 更新命令 ${state.update_command || "ml update"}`);
   renderConnection(nodes.find(n => n.active));
   renderScan();
+  renderTokenHint();
   renderList();
   if (activeModalId === "node_modal") renderNodeDetail();
   if (activeModalId === "node_channel_modal") renderNodeChannelPicker();
@@ -5370,11 +5625,11 @@ function channelNodeUsageMap() {
   return map;
 }
 
-function updateNodeRow(row, node, usageNodeMap) {
+function updateNodeRow(row, node, usageNodeMap, latencyMap) {
   const pending = state.is_connecting && state.pending_node_id === node.id;
   const testing = testingNodeIds.has(node.id) || node.probe_status === "testing";
   const status = pending || testing ? "testing" : node.probe_status || "not_checked";
-  const country = translateCountry(node.country) || node.country_short;
+  const country = translateCountry(node.country, node.country_short) || node.country_short;
   const address = nodeAddress(node);
   const detail = row.querySelector(".node-link");
   const badge = row.querySelector(".badge");
@@ -5390,7 +5645,7 @@ function updateNodeRow(row, node, usageNodeMap) {
   row.classList.toggle("active-row", inUse);
   badge.className = "badge " + (inUse ? "available" : status);
   setText(badge, inUse ? "已连接" : pending ? "切换中" : translateStatus(status));
-  setHtmlIfChanged(row.cells[2], nodeLatencyHtml(node));
+  setHtmlIfChanged(row.cells[2], nodeLatencyHtml(node, fallbackLatencyForNode(node, latencyMap)));
   // 操作列一律只显示「切换」按钮，不看节点是已连接还是可用。
   connect.disabled = state.is_connecting || channelActionInFlight >= 0;
   connect.hidden = false;
@@ -5407,10 +5662,11 @@ function renderRows(page, emptyMessage) {
   const focused = body.contains(document.activeElement) ? document.activeElement : null;
   const focusRow = focused?.closest("tr");
   const usageNodeMap = channelNodeUsageMap();
+  const latencyMap = channelLatencyMap();
   for (const [index, node] of page.entries()) {
     const row = previous.get(node.id) || createNodeRow(node.id);
     previous.delete(node.id);
-    updateNodeRow(row, node, usageNodeMap);
+    updateNodeRow(row, node, usageNodeMap, latencyMap);
     if (row !== body.rows[index]) body.insertBefore(row, body.rows[index] || null);
   }
   if (!page.length) {
@@ -5468,10 +5724,19 @@ function renderNodeDetail() {
   const detailState = n && n.active ? "已连接（主连接）"
     : detailUsage.length ? `已连接（通道 ${detailUsage.map(i => "#" + (i + 1)).join("、")}）`
       : translateStatus(busy ? "testing" : n?.probe_status);
+  const detailLatency = n ? latencyForNode(n, fallbackLatencyForNode(n, channelLatencyMap())) : 0;
+  const rttText = detailLatency > 0
+    ? `${detailLatency} ms（当前出口探测）`
+    : (n && n.probe_status === "unavailable" ? "—（节点不可用）" : "—");
+  const handshakeMs = Number(n && n.handshake_ms) || 0;
+  const handshakeText = handshakeMs > 0
+    ? `${handshakeMs} ms（建链耗时）`
+    : (n && n.active ? "—（本次连接未记录）" : "—（仅已连接节点有记录）");
   const facts = n ? [
-    ["节点申报国家", translateCountry(n.country)], ["节点入口", nodeAddress(n)],
+    ["节点申报国家", translateCountry(n.country, n.country_short)], ["节点入口", nodeAddress(n)],
     ["状态", detailState],
-    ["本机实测", n.latency_ms > 0 ? `${n.latency_ms} ms` : "暂无"],
+    ["网络延迟 RTT", rttText],
+    ["OpenVPN 握手", handshakeText],
     ["IP 位置", n.location], ["运营商", n.owner || n.as_name], ["ASN", n.asn], ["IP 类型", ipTypeLabel(n)],
     ["查询来源", (n.ip_type_sources || []).join("、")],
     ["查询说明", n.ip_type_reason === "last_known_metadata" ? "暂时无法查询，以上为上次的归属资料。" : ""],
@@ -5486,6 +5751,81 @@ function renderNodeDetail() {
 }
 $("detail_favorite").onclick = event => toggleFavorite(detailNodeId, event);
 $("detail_test").onclick = () => testNode(detailNodeId);
+
+// ---- 版本检查与 GitHub 只读 Token ----
+function setUpdateStatus(message, kind) {
+  const el = $("update_check_status");
+  if (!el) return;
+  el.hidden = !message;
+  el.className = "update-check-status" + (kind ? " " + kind : "");
+  setText(el, message || "");
+}
+
+function setTokenHint(text) {
+  const el = $("github_token_hint");
+  if (!el) return;
+  el.dataset.touched = "1";
+  setText(el, text || "");
+}
+
+function renderTokenHint() {
+  const el = $("github_token_hint");
+  if (!el || el.dataset.touched) return;
+  setText(el, state.github_token_saved
+    ? `当前已保存 Token（${state.github_token_hint || "已隐藏"}）`
+    : "未配置 Token（私有仓库会返回 404）");
+}
+
+async function checkUpdate() {
+  const btn = $("btn_check_update");
+  if (btn) btn.disabled = true;
+  setUpdateStatus("正在检查 GitHub 最新版本…", "");
+  try {
+    const response = await fetchWithTimeout("./api/check_update", {}, 15000);
+    const result = await readJsonResponse(response, "检查更新失败");
+    setTokenHint(result.token_saved ? `已保存 Token（${result.token_hint}）` : "未配置 Token（私有仓库会返回 404）");
+    if (!result.ok) {
+      setUpdateStatus(result.error || "检查更新失败", "error");
+      return;
+    }
+    if (result.has_update) {
+      setUpdateStatus(`发现新版本 V${result.latest}（当前 V${result.current}），更新命令：${state.update_command || "ml update"}`, "available");
+      const link = $("latest_release_link");
+      if (link && result.url) link.href = result.url;
+    } else {
+      setUpdateStatus(`已是最新版本 V${result.current}`, "current");
+    }
+  } catch (error) {
+    setUpdateStatus("检查更新失败：" + (error.message || "网络异常"), "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function saveGithubToken() {
+  const input = $("github_token_input");
+  const btn = $("btn_save_github_token");
+  if (!input) return;
+  const token = input.value.trim();
+  if (btn) btn.disabled = true;
+  try {
+    const response = await fetchWithTimeout("./api/github_token", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ token })
+    }, 15000);
+    const result = await readJsonResponse(response, "保存 Token 失败");
+    input.value = "";
+    setTokenHint(result.token_saved ? `已保存（${result.token_hint}），可点「检查更新」验证` : "已清除 Token");
+  } catch (error) {
+    setTokenHint("保存失败：" + (error.message || "未知错误"));
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+$("btn_check_update").onclick = checkUpdate;
+$("btn_save_github_token").onclick = saveGithubToken;
 
 // Hook up page buttons events
 $("btn_first_page").onclick = () => { currentPage = 1; render(); };
@@ -5953,7 +6293,7 @@ function populateRoutingCountries() {
   const countMap = {};
   nodes.forEach(n => {
     const code = String(n.country_short || "").trim().toUpperCase();
-    const c = translateCountry(n.country);
+    const c = translateCountry(n.country, code);
     if (/^[A-Z]{2}$/.test(code) && c) {
       const current = countMap[code] || {name: c, count: 0};
       current.count += 1;
@@ -6900,11 +7240,20 @@ class Handler(BaseHTTPRequestHandler):
                 stripped = n.copy()
                 if "config_text" in stripped:
                     del stripped["config_text"]
+                stripped["handshake_ms"], stripped["handshake_at"] = handshake_for_node(n)
                 stripped_nodes.append(stripped)
             connection_state["valid_nodes"] = sum(n.get("probe_status") == "available" for n in nodes)
             self.send_json({"nodes": stripped_nodes, "state": connection_state, "revision": revision})
-        elif effective_path == "/api/check_update_disabled":
-            self.send_json({"ok": False, "error": "更新检查功能已移除"}, HTTPStatus.NOT_FOUND)
+        elif effective_path == "/api/check_update":
+            settings = load_github_settings()
+            result = update_check.check_latest_release(
+                GITHUB_REPOSITORY, APP_VERSION, settings.get("token", "")
+            )
+            result["current"] = APP_VERSION
+            result["repo"] = GITHUB_REPOSITORY
+            result["token_saved"] = bool(settings.get("token"))
+            result["token_hint"] = mask_token(settings.get("token", ""))
+            self.send_json(result)
         elif effective_path.startswith("/configs/"):
             filename = urllib.parse.unquote(effective_path.removeprefix("/configs/"))
             with lock:
@@ -7143,6 +7492,23 @@ class Handler(BaseHTTPRequestHandler):
 
         if not self.is_authorized():
             self.send_json({"error": "Unauthorized"}, HTTPStatus.UNAUTHORIZED)
+            return
+
+        if effective_path == "/api/github_token":
+            try:
+                payload = self.read_json_body()
+                token = str(payload.get("token") or "").strip()
+                if token and not re.fullmatch(r"[A-Za-z0-9_\-]{20,255}", token):
+                    self.send_json({"ok": False, "error": "Token 格式不正确"}, HTTPStatus.BAD_REQUEST)
+                    return
+                save_github_settings(token)
+                if token:
+                    log_to_json("INFO", "Settings", "已更新 GitHub 只读 Token（用于版本检查）")
+                else:
+                    log_to_json("INFO", "Settings", "已清除 GitHub Token")
+                self.send_json({"ok": True, "token_saved": bool(token), "token_hint": mask_token(token)})
+            except Exception as exc:
+                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
             return
 
         if effective_path == "/api/update_credentials":

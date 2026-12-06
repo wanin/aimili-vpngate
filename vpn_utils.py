@@ -103,7 +103,189 @@ COUNTRY_TRANSLATIONS = {
     "Macau": "澳门",
     "Iceland": "冰岛",
     "Luxembourg": "卢森堡",
+    "Peru": "秘鲁",
+    "Venezuela": "委内瑞拉",
+    "Bolivia": "玻利维亚",
+    "Costa Rica": "哥斯达黎加",
+    "Panama": "巴拿马",
+    "Paraguay": "巴拉圭",
+    "Ecuador": "厄瓜多尔",
+    "Uruguay": "乌拉圭",
+    "Guatemala": "危地马拉",
+    "Honduras": "洪都拉斯",
+    "Nicaragua": "尼加拉瓜",
+    "El Salvador": "萨尔瓦多",
+    "Dominican Republic": "多米尼加",
+    "Puerto Rico": "波多黎各",
+    "Kenya": "肯尼亚",
+    "Nigeria": "尼日利亚",
+    "Ghana": "加纳",
+    "Tanzania": "坦桑尼亚",
+    "Uganda": "乌干达",
+    "Zimbabwe": "津巴布韦",
+    "Zambia": "赞比亚",
+    "Botswana": "博茨瓦纳",
+    "Namibia": "纳米比亚",
+    "Mozambique": "莫桑比克",
+    "Angola": "安哥拉",
+    "Senegal": "塞内加尔",
+    "Cote d'Ivoire": "科特迪瓦",
+    "Côte d'Ivoire": "科特迪瓦",
+    "Morocco": "摩洛哥",
+    "Tunisia": "突尼斯",
+    "Algeria": "阿尔及利亚",
+    "Lebanon": "黎巴嫩",
+    "Jordan": "约旦",
+    "Kuwait": "科威特",
+    "Bahrain": "巴林",
+    "Qatar": "卡塔尔",
+    "Oman": "阿曼",
+    "Yemen": "也门",
+    "Cyprus": "塞浦路斯",
+    "Malta": "马耳他",
+    "Montenegro": "黑山",
+    "Bosnia and Herzegovina": "波黑",
+    "North Macedonia": "北马其顿",
+    "Macedonia": "北马其顿",
+    "Belarus": "白俄罗斯",
+    "Bulgaria": "保加利亚",
+    "Croatia": "克罗地亚",
+    "Slovenia": "斯洛文尼亚",
+    "Slovakia": "斯洛伐克",
+    "Serbia": "塞尔维亚",
+    "Lithuania": "立陶宛",
+    "Latvia": "拉脱维亚",
+    "Estonia": "爱沙尼亚",
+    "Moldova": "摩尔多瓦",
+    "Albania": "阿尔巴尼亚",
+    "Armenia": "亚美尼亚",
+    "Azerbaijan": "阿塞拜疆",
+    "Uzbekistan": "乌兹别克斯坦",
+    "Kyrgyzstan": "吉尔吉斯斯坦",
+    "Tajikistan": "塔吉克斯坦",
+    "Turkmenistan": "土库曼斯坦",
+    "Nepal": "尼泊尔",
+    "Bangladesh": "孟加拉国",
+    "Pakistan": "巴基斯坦",
+    "Sri Lanka": "斯里兰卡",
+    "Myanmar": "缅甸",
+    "Laos": "老挝",
+    "Brunei": "文莱",
+    "Korea, Republic of": "韩国",
 }
+
+# ISO 3166-1 alpha-2 → 中文名。用于把国家代码统一映射成中文，避免 VPNGate / IP 归属接口
+# 只给英文名或只给代码时出现中英混排。
+COUNTRY_CODE_ZH = {
+    "AD": "安道尔", "AE": "阿联酋", "AF": "阿富汗", "AG": "安提瓜和巴布达", "AI": "安圭拉",
+    "AL": "阿尔巴尼亚", "AM": "亚美尼亚", "AO": "安哥拉", "AQ": "南极洲", "AR": "阿根廷",
+    "AS": "美属萨摩亚", "AT": "奥地利", "AU": "澳大利亚", "AW": "阿鲁巴", "AX": "奥兰群岛",
+    "AZ": "阿塞拜疆", "BA": "波黑", "BB": "巴巴多斯", "BD": "孟加拉国", "BE": "比利时",
+    "BF": "布基纳法索", "BG": "保加利亚", "BH": "巴林", "BI": "布隆迪", "BJ": "贝宁",
+    "BL": "圣巴泰勒米", "BM": "百慕大", "BN": "文莱", "BO": "玻利维亚", "BQ": "荷属加勒比",
+    "BR": "巴西", "BS": "巴哈马", "BT": "不丹", "BV": "布韦岛", "BW": "博茨瓦纳",
+    "BY": "白俄罗斯", "BZ": "伯利兹", "CA": "加拿大", "CC": "科科斯群岛", "CD": "刚果（金）",
+    "CF": "中非", "CG": "刚果（布）", "CH": "瑞士", "CI": "科特迪瓦", "CK": "库克群岛",
+    "CL": "智利", "CM": "喀麦隆", "CN": "中国", "CO": "哥伦比亚", "CR": "哥斯达黎加",
+    "CU": "古巴", "CV": "佛得角", "CW": "库拉索", "CX": "圣诞岛", "CY": "塞浦路斯",
+    "CZ": "捷克", "DE": "德国", "DJ": "吉布提", "DK": "丹麦", "DM": "多米尼克",
+    "DO": "多米尼加", "DZ": "阿尔及利亚", "EC": "厄瓜多尔", "EE": "爱沙尼亚", "EG": "埃及",
+    "EH": "西撒哈拉", "ER": "厄立特里亚", "ES": "西班牙", "ET": "埃塞俄比亚", "FI": "芬兰",
+    "FJ": "斐济", "FK": "福克兰群岛", "FM": "密克罗尼西亚", "FO": "法罗群岛", "FR": "法国",
+    "GA": "加蓬", "GB": "英国", "GD": "格林纳达", "GE": "格鲁吉亚", "GF": "法属圭亚那",
+    "GG": "根西", "GH": "加纳", "GI": "直布罗陀", "GL": "格陵兰", "GM": "冈比亚",
+    "GN": "几内亚", "GP": "瓜德罗普", "GQ": "赤道几内亚", "GR": "希腊",
+    "GS": "南乔治亚和南桑威奇群岛", "GT": "危地马拉", "GU": "关岛", "GW": "几内亚比绍",
+    "GY": "圭亚那", "HK": "香港", "HM": "赫德岛和麦克唐纳群岛", "HN": "洪都拉斯", "HR": "克罗地亚",
+    "HT": "海地", "HU": "匈牙利", "ID": "印度尼西亚", "IE": "爱尔兰", "IL": "以色列",
+    "IM": "马恩岛", "IN": "印度", "IO": "英属印度洋领地", "IQ": "伊拉克", "IR": "伊朗",
+    "IS": "冰岛", "IT": "意大利", "JE": "泽西", "JM": "牙买加", "JO": "约旦",
+    "JP": "日本", "KE": "肯尼亚", "KG": "吉尔吉斯斯坦", "KH": "柬埔寨", "KI": "基里巴斯",
+    "KM": "科摩罗", "KN": "圣基茨和尼维斯", "KP": "朝鲜", "KR": "韩国", "KW": "科威特",
+    "KY": "开曼群岛", "KZ": "哈萨克斯坦", "LA": "老挝", "LB": "黎巴嫩", "LC": "圣卢西亚",
+    "LI": "列支敦士登", "LK": "斯里兰卡", "LR": "利比里亚", "LS": "莱索托", "LT": "立陶宛",
+    "LU": "卢森堡", "LV": "拉脱维亚", "LY": "利比亚", "MA": "摩洛哥", "MC": "摩纳哥",
+    "MD": "摩尔多瓦", "ME": "黑山", "MF": "法属圣马丁", "MG": "马达加斯加", "MH": "马绍尔群岛",
+    "MK": "北马其顿", "ML": "马里", "MM": "缅甸", "MN": "蒙古", "MO": "澳门",
+    "MP": "北马里亚纳群岛", "MQ": "马提尼克", "MR": "毛里塔尼亚", "MS": "蒙特塞拉特", "MT": "马耳他",
+    "MU": "毛里求斯", "MV": "马尔代夫", "MW": "马拉维", "MX": "墨西哥", "MY": "马来西亚",
+    "MZ": "莫桑比克", "NA": "纳米比亚", "NC": "新喀里多尼亚", "NE": "尼日尔", "NF": "诺福克岛",
+    "NG": "尼日利亚", "NI": "尼加拉瓜", "NL": "荷兰", "NO": "挪威", "NP": "尼泊尔",
+    "NR": "瑙鲁", "NU": "纽埃", "NZ": "新西兰", "OM": "阿曼", "PA": "巴拿马",
+    "PE": "秘鲁", "PF": "法属波利尼西亚", "PG": "巴布亚新几内亚", "PH": "菲律宾", "PK": "巴基斯坦",
+    "PL": "波兰", "PM": "圣皮埃尔和密克隆", "PN": "皮特凯恩群岛", "PR": "波多黎各", "PS": "巴勒斯坦",
+    "PT": "葡萄牙", "PW": "帕劳", "PY": "巴拉圭", "QA": "卡塔尔", "RE": "留尼汪",
+    "RO": "罗马尼亚", "RS": "塞尔维亚", "RU": "俄罗斯", "RW": "卢旺达", "SA": "沙特阿拉伯",
+    "SB": "所罗门群岛", "SC": "塞舌尔", "SD": "苏丹", "SE": "瑞典", "SG": "新加坡",
+    "SH": "圣赫勒拿", "SI": "斯洛文尼亚", "SJ": "斯瓦尔巴和扬马延", "SK": "斯洛伐克", "SL": "塞拉利昂",
+    "SM": "圣马力诺", "SN": "塞内加尔", "SO": "索马里", "SR": "苏里南", "SS": "南苏丹",
+    "ST": "圣多美和普林西比", "SV": "萨尔瓦多", "SX": "荷属圣马丁", "SY": "叙利亚", "SZ": "斯威士兰",
+    "TC": "特克斯和凯科斯群岛", "TD": "乍得", "TF": "法属南部领地", "TG": "多哥", "TH": "泰国",
+    "TJ": "塔吉克斯坦", "TK": "托克劳", "TL": "东帝汶", "TM": "土库曼斯坦", "TN": "突尼斯",
+    "TO": "汤加", "TR": "土耳其", "TT": "特立尼达和多巴哥", "TV": "图瓦卢", "TW": "台湾",
+    "TZ": "坦桑尼亚", "UA": "乌克兰", "UG": "乌干达", "UM": "美国本土外小岛屿", "US": "美国",
+    "UY": "乌拉圭", "UZ": "乌兹别克斯坦", "VA": "梵蒂冈", "VC": "圣文森特和格林纳丁斯",
+    "VE": "委内瑞拉", "VG": "英属维尔京群岛", "VI": "美属维尔京群岛", "VN": "越南", "VU": "瓦努阿图",
+    "WF": "瓦利斯和富图纳", "WS": "萨摩亚", "YE": "也门", "YT": "马约特", "ZA": "南非",
+    "ZM": "赞比亚", "ZW": "津巴布韦",
+}
+
+_COUNTRY_NAME_INDEX: dict[str, str] | None = None
+
+
+def _country_key(value: Any) -> str:
+    return re.sub(r"[^a-z]", "", str(value or "").lower())
+
+
+def _country_name_index() -> dict[str, str]:
+    global _COUNTRY_NAME_INDEX
+    if _COUNTRY_NAME_INDEX is None:
+        index: dict[str, str] = {}
+        for name, zh in COUNTRY_TRANSLATIONS.items():
+            index.setdefault(_country_key(name), zh)
+        index.setdefault("republicofkorea", "韩国")
+        _COUNTRY_NAME_INDEX = index
+    return _COUNTRY_NAME_INDEX
+
+
+def country_to_zh(value: Any = "", code: Any = "") -> str:
+    """把国家代码或英文国家名统一转成中文名；已是中文或无法识别时原样返回。"""
+    code_upper = str(code or "").strip().upper()
+    if code_upper in COUNTRY_CODE_ZH:
+        return COUNTRY_CODE_ZH[code_upper]
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if any("\u4e00" <= ch <= "\u9fff" for ch in text):
+        return text
+    upper = text.upper()
+    if upper in COUNTRY_CODE_ZH:
+        return COUNTRY_CODE_ZH[upper]
+    hit = _country_name_index().get(_country_key(text))
+    if hit:
+        return hit
+    return text
+
+
+def localize_location(place: Any, country_code: Any = "") -> str:
+    """把 IP 归属地里的国家段换成中文；兼容「A · B · C」与旧缓存里空格拼接的写法。"""
+    text = str(place or "").strip()
+    if not text:
+        return ""
+    if "·" in text:
+        parts = [part.strip() for part in text.split("·") if part.strip()]
+        if parts:
+            parts[0] = country_to_zh(parts[0], country_code)
+        return " · ".join(parts)
+    zh = country_to_zh("", country_code)
+    if zh:
+        for name in sorted(COUNTRY_TRANSLATIONS, key=len, reverse=True):
+            if text.lower().startswith(name.lower()):
+                rest = text[len(name):].strip()
+                return f"{zh} · {rest}" if rest else zh
+        return text
+    return text
+
 
 def _safe_int(val: Any, default: int = 0) -> int:
     try:
@@ -539,7 +721,12 @@ def parse_ip_report(ip: str, data: Any, source: str) -> dict[str, Any]:
         risk, location = data, data.get("location") or data
     risk = risk if isinstance(risk, dict) else {}
     location = location if isinstance(location, dict) else {}
-    place = [location.get("country"), location.get("state") or location.get("region"), location.get("city")]
+    country_code = str(location.get("country_code") or "").upper()
+    place = [
+        country_to_zh(location.get("country"), country_code),
+        location.get("state") or location.get("region"),
+        location.get("city"),
+    ]
     place = " · ".join(dict.fromkeys(part for part in place if isinstance(part, str) and part))
     if risk.get("is_mobile") is True:
         kind, reason = "mobile", "secondary_mobile"
@@ -549,7 +736,6 @@ def parse_ip_report(ip: str, data: Any, source: str) -> dict[str, Any]:
         kind, reason = "unknown", "network_type_unconfirmed"
     owner = owner.strip() if isinstance(owner, str) else ""
     asn = str(asn) if isinstance(asn, (str, int)) and not isinstance(asn, bool) else ""
-    country_code = str(location.get("country_code") or "").upper()
     if not (owner or asn or place or country_code or kind != "unknown"):
         return {}
     proxy = any(risk.get(key) is True for key in ("is_proxy", "is_vpn", "is_tor"))
@@ -585,6 +771,8 @@ def apply_ip_cache_entry(node: dict[str, Any], entry: dict[str, Any]) -> None:
         "geo_country_short",
     ):
         node[key] = entry.get(key, "")
+    # 旧缓存里 location 是英文（甚至空格拼接），读取时就地本地化，避免详情页中英混排。
+    node["location"] = localize_location(entry.get("location"), entry.get("geo_country_short"))
 
 def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
     # 1. Read cache thread-safely
@@ -655,7 +843,10 @@ def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
             elif item.get("proxy"):
                 quality = "proxy"
 
-            loc = " ".join(part for part in [item.get("country"), item.get("regionName"), item.get("city")] if part)
+            loc_country = country_to_zh(item.get("country"), item.get("countryCode"))
+            loc = " · ".join(
+                part for part in [loc_country, item.get("regionName"), item.get("city")] if part
+            )
 
             new_entries[query_ip] = {
                 "owner": item.get("org") or item.get("isp") or "",

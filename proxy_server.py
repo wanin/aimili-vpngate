@@ -23,6 +23,27 @@ def parse_positive_int(value: str | None, default: int) -> int:
 MAX_PROXY_CONNECTIONS = parse_positive_int(os.environ.get("LOCAL_PROXY_MAX_CONNECTIONS"), 256)
 proxy_connection_sem = threading.BoundedSemaphore(MAX_PROXY_CONNECTIONS)
 
+# 通道存活活动记录（仅用于僵死判定，不统计流量大小）：key = 本地代理端口。
+_activity_by_port: dict[int, dict[str, float]] = {}
+_activity_lock = threading.Lock()
+
+
+def register_channel_activity(port: int) -> dict[str, float]:
+    with _activity_lock:
+        rec = _activity_by_port.get(port)
+        if rec is None:
+            rec = {"last_conn": 0.0, "last_traffic": 0.0, "connected": 0}
+            _activity_by_port[port] = rec
+        return rec
+
+
+def channel_activity(port: int) -> dict[str, float]:
+    with _activity_lock:
+        rec = _activity_by_port.get(port)
+        if rec is None:
+            return {"last_conn": 0.0, "last_traffic": 0.0, "connected": 0}
+        return dict(rec)
+
 def recv_exact(sock: socket.socket, size: int) -> bytes:
     data = b""
     while len(data) < size:
@@ -221,7 +242,7 @@ def create_connection(address: tuple[str, int], timeout: float = 20, dev: str = 
     else:
         raise OSError("getaddrinfo returns empty list")
 
-def relay(left: socket.socket, right: socket.socket) -> None:
+def relay(left: socket.socket, right: socket.socket, activity: dict[str, float] | None = None) -> None:
     sockets = [left, right]
     while sockets:
         readable, _, errored = select.select(sockets, [], sockets, 120)
@@ -237,9 +258,11 @@ def relay(left: socket.socket, right: socket.socket) -> None:
                 except OSError:
                     pass
             else:
+                if activity is not None:
+                    activity["last_traffic"] = time.time()
                 target.sendall(data)
 
-def socks5_client(client: socket.socket, first_byte: bytes, dev: str = "tun0") -> None:
+def socks5_client(client: socket.socket, first_byte: bytes, dev: str = "tun0", activity: dict[str, float] | None = None) -> None:
     upstream = None
     try:
         methods_count = recv_exact(client, 1)[0]
@@ -288,7 +311,7 @@ def socks5_client(client: socket.socket, first_byte: bytes, dev: str = "tun0") -
                 pass
             raise
         client.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
-        relay(client, upstream)
+        relay(client, upstream, activity)
     finally:
         client.close()
         if upstream:
@@ -307,7 +330,7 @@ HTTP_TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z", re.ASCII)
 _HTTP_BAD_REQUEST = b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
 
 
-def http_client(client: socket.socket, first_byte: bytes, dev: str = "tun0") -> None:
+def http_client(client: socket.socket, first_byte: bytes, dev: str = "tun0", activity: dict[str, float] | None = None) -> None:
     upstream = None
     try:
         raw = read_http_header(client, first_byte)
@@ -340,7 +363,7 @@ def http_client(client: socket.socket, first_byte: bytes, dev: str = "tun0") -> 
             client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             if rest:
                 upstream.sendall(rest)
-            relay(client, upstream)
+            relay(client, upstream, activity)
             return
 
         parsed = urllib.parse.urlsplit(target)
@@ -386,9 +409,13 @@ def http_client(client: socket.socket, first_byte: bytes, dev: str = "tun0") -> 
             if not chunk:
                 raise ConnectionError("Incomplete HTTP request body")
             upstream.sendall(chunk)
+            if activity is not None:
+                activity["last_traffic"] = time.time()
             remaining -= len(chunk)
         while chunk := upstream.recv(65536):
             client.sendall(chunk)
+            if activity is not None:
+                activity["last_traffic"] = time.time()
     except ValueError:
         client.sendall(_HTTP_BAD_REQUEST)
     except OSError as exc:
@@ -402,14 +429,14 @@ def http_client(client: socket.socket, first_byte: bytes, dev: str = "tun0") -> 
         if upstream:
             upstream.close()
 
-def proxy_client(client: socket.socket, address: tuple[str, int], dev: str = "tun0") -> None:
+def proxy_client(client: socket.socket, address: tuple[str, int], dev: str = "tun0", activity: dict[str, float] | None = None) -> None:
     try:
         client.settimeout(30)
         first = recv_exact(client, 1)
         if first == b"\x05":
-            socks5_client(client, first, dev)
+            socks5_client(client, first, dev, activity)
         else:
-            http_client(client, first, dev)
+            http_client(client, first, dev, activity)
     except Exception as e:
         err_msg = str(e)
         if "[错误代码" in err_msg:
@@ -452,6 +479,7 @@ def start_proxy_server(
     server: socket.socket | None = None,
     dev: str = "tun0",
     stop_event: threading.Event | None = None,
+    activity: dict[str, float] | None = None,
 ) -> None:
     get_proxy_credentials()
     if server is None:
@@ -486,10 +514,16 @@ def start_proxy_server(
                 client_socket: socket.socket = client,
                 client_address: tuple[str, int] = address,
                 device: str = dev,
+                channel_activity: dict[str, float] | None = activity,
             ) -> None:
                 try:
-                    proxy_client(client_socket, client_address, device)
+                    if channel_activity is not None:
+                        channel_activity["last_conn"] = time.time()
+                        channel_activity["connected"] = channel_activity.get("connected", 0) + 1
+                    proxy_client(client_socket, client_address, device, channel_activity)
                 finally:
+                    if channel_activity is not None:
+                        channel_activity["connected"] = max(0, channel_activity.get("connected", 1) - 1)
                     proxy_connection_sem.release()
 
             try:

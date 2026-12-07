@@ -147,6 +147,63 @@ def normalize_channel_index_list(value: Any, count: int | None = None) -> list[i
     return result
 
 
+_CHANNEL_PROFILE_IP_TYPES = {"all", "residential", "hosting"}
+_CHANNEL_PROFILE_PREFERS = {"latency", "score", "speed"}
+
+
+def _clean_channel_text(value: Any, limit: int) -> str:
+    text = re.sub(r"[^\w一-龥\- ]", "", str(value or "").strip(), flags=re.UNICODE)
+    return text.strip()[:limit]
+
+
+def normalize_channel_profiles(raw: Any, count: int | None = None) -> dict[str, dict[str, str]]:
+    """归一化每通道独立策略：{ "1": {alias, force_country, routing_ip_type, node_tag, prefer} }。"""
+    if not isinstance(raw, dict):
+        return {}
+    upper = MAX_PROXY_CHANNELS - 1 if count is None else max(0, min(MAX_PROXY_CHANNELS - 1, int(count) - 1))
+    profiles: dict[str, dict[str, str]] = {}
+    for key, value in raw.items():
+        try:
+            index = int(key)
+        except (TypeError, ValueError):
+            continue
+        if not (1 <= index <= upper) or not isinstance(value, dict):
+            continue
+        ip_type = str(value.get("routing_ip_type") or "").strip()
+        if ip_type not in _CHANNEL_PROFILE_IP_TYPES:
+            ip_type = ""
+        prefer = str(value.get("prefer") or "").strip()
+        if prefer not in _CHANNEL_PROFILE_PREFERS:
+            prefer = ""
+        # 此处只做轻量清洗，避免在模块初始化阶段前向引用后面才定义的
+        # normalize_routing_country（会被 init 的 except 吞掉，导致端口回落到默认值）。
+        force_country = str(value.get("force_country") or "").strip().upper()
+        profiles[str(index)] = {
+            "alias": _clean_channel_text(value.get("alias"), 20),
+            "force_country": force_country,
+            "routing_ip_type": ip_type,
+            "node_tag": _clean_channel_text(value.get("node_tag"), 24),
+            "prefer": prefer,
+        }
+    return profiles
+
+
+def get_channel_profile(index: int, ui_cfg: dict[str, Any]) -> dict[str, str]:
+    profiles = ui_cfg.get("channel_profiles") or {}
+    if not isinstance(profiles, dict):
+        return {"alias": "", "force_country": "", "routing_ip_type": "", "node_tag": "", "prefer": ""}
+    profile = profiles.get(str(index)) or {}
+    if not isinstance(profile, dict):
+        return {"alias": "", "force_country": "", "routing_ip_type": "", "node_tag": "", "prefer": ""}
+    return {
+        "alias": _clean_channel_text(profile.get("alias"), 20),
+        "force_country": str(profile.get("force_country") or "").strip().upper(),
+        "routing_ip_type": str(profile.get("routing_ip_type") or "").strip(),
+        "node_tag": _clean_channel_text(profile.get("node_tag"), 24),
+        "prefer": str(profile.get("prefer") or "").strip(),
+    }
+
+
 def ports_conflict(web_port: Any, proxy_port: Any) -> bool:
     try:
         return int(web_port) == int(proxy_port)
@@ -190,6 +247,8 @@ MAX_PROXY_CHANNELS = 10
 CHANNEL_HEALTH_INTERVAL_SECONDS = 90
 CHANNEL_RETRY_SECONDS = 20
 CHANNEL_NODE_COOLDOWN_SECONDS = 300
+# 进程存活但长时间无流量、且出口探测失败，判定为僵死隧道并重启该通道。
+CHANNEL_STUCK_NO_TRAFFIC_SECONDS = 180
 UI_HOST = os.environ.get("UI_HOST", "0.0.0.0")
 UI_SESSION_TTL_SECONDS = env_int("UI_SESSION_TTL_SECONDS", 12 * 3600, 60, 30 * 86400)
 UI_TRUST_LOOPBACK_PROXY = os.environ.get("UI_TRUST_LOOPBACK_PROXY") == "1"
@@ -489,6 +548,7 @@ def load_ui_config() -> dict[str, Any]:
             "favorite_node_ids": [],
             "fav_fail_fallback": False,
             "discovery_countries": [],
+            "channel_profiles": {},
         }
         updated = False
         if auth_file.exists():
@@ -500,7 +560,7 @@ def load_ui_config() -> dict[str, Any]:
                 data = json.loads(auth_file.read_text(encoding="utf-8"))
                 for key, val in data.items():
                     config[key] = val
-                for key in ["host", "port", "proxy_port", "proxy_channel_count", "disabled_channel_indexes", "routing_mode", "force_country", "routing_ip_type", "connection_enabled", "fixed_node_id", "favorite_node_ids", "fav_fail_fallback", "discovery_countries"]:
+                for key in ["host", "port", "proxy_port", "proxy_channel_count", "disabled_channel_indexes", "routing_mode", "force_country", "routing_ip_type", "connection_enabled", "fixed_node_id", "favorite_node_ids", "fav_fail_fallback", "discovery_countries", "channel_profiles"]:
                     if key not in data:
                         updated = True
             except (OSError, ValueError, AttributeError) as exc:
@@ -555,6 +615,13 @@ def load_ui_config() -> dict[str, Any]:
         normalized_discovery_countries = normalize_discovery_countries(config.get("discovery_countries"))
         if normalized_discovery_countries != config.get("discovery_countries"):
             config["discovery_countries"] = normalized_discovery_countries
+            updated = True
+
+        normalized_profiles = normalize_channel_profiles(
+            config.get("channel_profiles"), normalized_channel_count
+        )
+        if normalized_profiles != config.get("channel_profiles"):
+            config["channel_profiles"] = normalized_profiles
             updated = True
             
         if not auth_file.exists() or updated:
@@ -722,6 +789,9 @@ def get_state() -> dict[str, Any]:
     state["proxy_channel_count"] = normalize_channel_count(ui_cfg.get("proxy_channel_count"))
     state["disabled_channel_indexes"] = normalize_channel_index_list(
         ui_cfg.get("disabled_channel_indexes"), state["proxy_channel_count"]
+    )
+    state["channel_profiles"] = normalize_channel_profiles(
+        ui_cfg.get("channel_profiles"), state["proxy_channel_count"]
     )
     state["proxy_channels"] = build_proxy_channels_state(
         state, state["proxy_channel_count"], state["disabled_channel_indexes"]
@@ -1947,6 +2017,10 @@ class ProxyChannel:
         self.desired_node_id = ""
         self.pending_node_id = ""
         self.reconnect_requested = False
+        self.last_healthy_at = 0.0
+        self.consecutive_failures = 0
+        self.connected_since = 0.0
+        self.alias = ""
 
     def snapshot(self) -> dict[str, Any]:
         host = f"[{LOCAL_PROXY_HOST}]" if ":" in LOCAL_PROXY_HOST else LOCAL_PROXY_HOST
@@ -1962,6 +2036,11 @@ class ProxyChannel:
             "ip": self.ip,
             "latency_ms": self.latency_ms,
             "disabled": self.status == "disabled",
+            "alias": self.alias,
+            "last_healthy_at": self.last_healthy_at,
+            "consecutive_failures": self.consecutive_failures,
+            "worker_alive": bool(self.thread and self.thread.is_alive()),
+            "listener_alive": bool(self.listener_thread and self.listener_thread.is_alive()),
         }
 
     def set_status(self, status: str, error: str = "", **fields: Any) -> None:
@@ -2005,11 +2084,18 @@ def build_proxy_channels_state(
         "latency_ms": parse_int(current_state.get("proxy_latency_ms")),
         "primary": True,
         "disabled": False,
+        "alias": "",
+        "last_healthy_at": 0.0,
+        "consecutive_failures": 0,
+        "worker_alive": False,
+        "listener_alive": False,
     }
     channels = [primary]
+    ui_cfg = load_ui_config()
     with channel_state_lock:
         for index in range(1, count):
             channel = proxy_channels.get(index)
+            profile = get_channel_profile(index, ui_cfg)
             if channel is None:
                 channels.append({
                     "index": index,
@@ -2024,16 +2110,40 @@ def build_proxy_channels_state(
                     "latency_ms": 0,
                     "primary": False,
                     "disabled": index in disabled,
+                    "alias": profile["alias"],
+                    "last_healthy_at": 0.0,
+                    "consecutive_failures": 0,
+                    "worker_alive": False,
+                    "listener_alive": False,
                 })
             else:
                 snapshot = channel.snapshot()
                 snapshot["primary"] = False
                 snapshot["disabled"] = index in disabled
+                snapshot["alias"] = profile["alias"] or snapshot.get("alias", "")
                 if index in disabled:
                     snapshot["status"] = "disabled"
                     snapshot["error"] = snapshot.get("error") or "已手动断开"
                 channels.append(snapshot)
     return channels
+
+
+def node_matches_tag(node: dict[str, Any], tag: str) -> bool:
+    keyword = tag.strip().lower()
+    if not keyword:
+        return True
+    haystack = " ".join(str(node.get(key) or "") for key in (
+        "id", "ip", "remote_host", "country", "country_short",
+    )).lower()
+    return keyword in haystack
+
+
+def channel_prefer_key(prefer: str):
+    if prefer == "score":
+        return lambda n: (-parse_int(n.get("score")), parse_int(n.get("latency_ms")) or 999999)
+    if prefer == "speed":
+        return lambda n: (-parse_int(n.get("speed")), parse_int(n.get("latency_ms")) or 999999)
+    return lambda n: (parse_int(n.get("latency_ms")) or 999999, -parse_int(n.get("score")))
 
 
 def channel_node_candidates(index: int, ui_cfg: dict[str, Any]) -> list[dict[str, Any]]:
@@ -2049,14 +2159,24 @@ def channel_node_candidates(index: int, ui_cfg: dict[str, Any]) -> list[dict[str
         # Skip the node that just failed for this channel so retries can move on.
         if channel and channel.failed_node_id and time.time() - channel.failed_at < CHANNEL_NODE_COOLDOWN_SECONDS:
             failed_id = channel.failed_node_id
+
+    profile = get_channel_profile(index, ui_cfg)
+    effective_cfg = dict(ui_cfg)
+    if profile["force_country"]:
+        effective_cfg["routing_mode"] = "fixed_region"
+        effective_cfg["force_country"] = profile["force_country"]
+    if profile["routing_ip_type"]:
+        effective_cfg["routing_ip_type"] = profile["routing_ip_type"]
+
     candidates = [
         node for node in nodes
         if node.get("probe_status") == "available"
         and str(node.get("id") or "") not in used
         and str(node.get("id") or "") != failed_id
+        and node_matches_tag(node, profile["node_tag"])
     ]
-    candidates = apply_routing_filters(candidates, ui_cfg)
-    candidates.sort(key=lambda n: (parse_int(n.get("latency_ms")) or 999999, -parse_int(n.get("score"))))
+    candidates = apply_routing_filters(candidates, effective_cfg)
+    candidates.sort(key=channel_prefer_key(profile["prefer"]))
     return candidates
 
 
@@ -2091,6 +2211,7 @@ def stop_proxy_channel(channel: ProxyChannel, reason: str = "", keep_status: boo
         channel.node_id = ""
         channel.ip = ""
         channel.latency_ms = 0
+        channel.connected_since = 0.0
         if not keep_status:
             channel.status = "idle"
             channel.error = reason
@@ -2115,9 +2236,10 @@ def open_proxy_channel_tunnel(channel: ProxyChannel, node: dict[str, Any]) -> No
         raise RuntimeError(f"策略路由配置失败（{channel.dev}）")
     channel.listener_stop_event = threading.Event()
     channel.listener = proxy_server.open_proxy_listener(LOCAL_PROXY_HOST, channel.port)
+    channel_activity = proxy_server.register_channel_activity(channel.port)
     channel.listener_thread = threading.Thread(
         target=proxy_server.start_proxy_server,
-        args=(LOCAL_PROXY_HOST, channel.port, channel.listener, channel.dev, channel.listener_stop_event),
+        args=(LOCAL_PROXY_HOST, channel.port, channel.listener, channel.dev, channel.listener_stop_event, channel_activity),
         name=f"proxy-channel-{channel.index}",
         daemon=True,
     )
@@ -2199,6 +2321,10 @@ def proxy_channel_worker(channel: ProxyChannel) -> None:
                 )
                 channel.failed_node_id = ""
                 channel.failed_at = 0.0
+                channel.last_healthy_at = time.time()
+                channel.connected_since = time.time()
+                channel.consecutive_failures = 0
+                channel.alias = get_channel_profile(channel.index, ui_cfg)["alias"]
                 mark_node_connected_via_channel(node_id, channel.index, channel.port)
                 log_to_json(
                     "INFO",
@@ -2210,6 +2336,8 @@ def proxy_channel_worker(channel: ProxyChannel) -> None:
                 stop_proxy_channel(channel)
                 channel.failed_node_id = node_id
                 channel.failed_at = time.time()
+                channel.consecutive_failures += 1
+                channel.last_healthy_at = 0.0
                 channel.set_status("error", message[:300], node_id=node_id, pending_node_id="")
                 log_to_json("WARNING", "Proxy", f"通道 {channel.index} 连接失败: {message}")
                 channel.stop_event.wait(CHANNEL_RETRY_SECONDS)
@@ -2236,15 +2364,33 @@ def proxy_channel_worker(channel: ProxyChannel) -> None:
                 if channel.process is None or channel.process.poll() is not None:
                     channel.failed_node_id = node_id
                     channel.failed_at = time.time()
-                    channel.set_status("error", "隧道已断开，正在重连", node_id=node_id)
+                    channel.consecutive_failures += 1
+                    channel.last_healthy_at = 0.0
+                    channel.set_status("error", "隧道进程已退出，正在重连", node_id=node_id)
+                    break
+                if channel.listener_thread is not None and not channel.listener_thread.is_alive():
+                    channel.failed_node_id = node_id
+                    channel.failed_at = time.time()
+                    channel.consecutive_failures += 1
+                    channel.last_healthy_at = 0.0
+                    channel.set_status("error", "本地代理监听线程已终止，正在重建通道", node_id=node_id)
                     break
                 if time.time() - last_health >= CHANNEL_HEALTH_INTERVAL_SECONDS:
                     last_health = time.time()
+                    activity = proxy_server.channel_activity(channel.port)
+                    idle_too_long = (
+                        channel.connected_since > 0.0
+                        and time.time() - channel.connected_since >= CHANNEL_STUCK_NO_TRAFFIC_SECONDS
+                        and (activity.get("last_traffic") or 0.0) <= 0.0
+                    )
                     result = check_proxy_health(proxy_port=channel.port, dev=channel.dev)
                     if not result.get("ok"):
                         channel.failed_node_id = node_id
                         channel.failed_at = time.time()
-                        channel.set_status("error", str(result.get("error") or "出口检测失败，正在重连"), node_id=node_id)
+                        channel.consecutive_failures += 1
+                        channel.last_healthy_at = 0.0
+                        reason = "隧道僵死（无流量且出口不通），正在重启通道" if idle_too_long else str(result.get("error") or "出口检测失败，正在重连")
+                        channel.set_status("error", reason, node_id=node_id)
                         break
                     channel.set_status(
                         "online", "",
@@ -2252,6 +2398,8 @@ def proxy_channel_worker(channel: ProxyChannel) -> None:
                         ip=str(result.get("ip") or ""),
                         latency_ms=parse_int(result.get("latency_ms")),
                     )
+                    channel.last_healthy_at = time.time()
+                    channel.consecutive_failures = 0
             stop_proxy_channel(channel, keep_status=True)
             channel.stop_event.wait(3)
     finally:
@@ -2367,6 +2515,46 @@ def set_channel_disabled(index: int, disabled: bool) -> dict[str, Any]:
         f"代理通道 {index} 已{'断开' if disabled else '恢复'}（由面板操作）",
     )
     return {"index": index, "disabled": disabled, "disabled_channel_indexes": updated}
+
+
+def save_channel_profile(
+    index: int,
+    alias: Any,
+    force_country: Any,
+    routing_ip_type: Any,
+    node_tag: Any,
+    prefer: Any,
+) -> dict[str, Any]:
+    count, ui_cfg = _require_extra_channel(index)
+    ip_type = str(routing_ip_type or "").strip()
+    if ip_type not in _CHANNEL_PROFILE_IP_TYPES:
+        ip_type = ""
+    prefer_value = str(prefer or "").strip()
+    if prefer_value not in _CHANNEL_PROFILE_PREFERS:
+        prefer_value = ""
+    profile = {
+        "alias": _clean_channel_text(alias, 20),
+        "force_country": normalize_routing_country(force_country),
+        "routing_ip_type": "" if ip_type == "all" else ip_type,
+        "node_tag": _clean_channel_text(node_tag, 24),
+        "prefer": prefer_value,
+    }
+    profiles = normalize_channel_profiles(ui_cfg.get("channel_profiles"), count)
+    if not any(profile.values()):
+        profiles.pop(str(index), None)
+    else:
+        profiles[str(index)] = profile
+    ui_cfg["channel_profiles"] = profiles
+    with lock:
+        DATA_DIR.mkdir(exist_ok=True, parents=True)
+        write_json(DATA_DIR / "ui_auth.json", ui_cfg)
+    with channel_state_lock:
+        channel = proxy_channels.get(index)
+        if channel is not None:
+            channel.alias = profile["alias"]
+            channel.reconnect_requested = True
+    log_to_json("INFO", "Proxy", f"通道 {index} 策略已更新：{profile}")
+    return {"index": index, "profile": profiles.get(str(index), {})}
 
 
 def probe_all_proxy_channels() -> list[dict[str, Any]]:
@@ -3692,6 +3880,7 @@ INDEX_HTML = r"""<!doctype html>
     /* 列宽用 minmax 让每列都能收缩；状态列不折行，超出省略，避免 860px 一带被逐字竖排 */
     .proxy-channel-list .channel-row { display: grid; grid-template-columns: minmax(118px, 148px) minmax(0, 190px) minmax(0, 178px) minmax(96px, 1fr) auto; align-items: center; gap: 8px 14px; padding: 8px 10px; border: 1px solid #253043; border-radius: 8px; background: #101828; }
     .proxy-channel-list .channel-name { font-size: 13px; color: #a7b3c6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .channel-alias-tag { display: inline-block; margin-left: 6px; font-size: 11px; color: #c7d2fe; background: rgba(99,102,241,0.14); border-radius: 5px; padding: 1px 7px; }
     .proxy-channel-list .channel-row .connection-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .proxy-channel-list .channel-status { font-size: 12px; color: #8fa0b8; justify-self: start; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .proxy-channel-list .channel-row[data-tone="ok"] .channel-status { color: #47d4a3; }
@@ -4586,6 +4775,65 @@ INDEX_HTML = r"""<!doctype html>
       <div id="node_channel_list" class="channel-picker"></div>
     </div>
   </div>
+  <div id="channel_policy_modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="channel_policy_modal_title" aria-hidden="true">
+    <div class="modal-content" tabindex="-1" style="max-width: 480px;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px;">
+        <h3 id="channel_policy_modal_title" style="margin: 0; font-size: 18px; font-weight: 700; color: var(--text-primary);">通道策略</h3>
+        <button type="button" aria-label="关闭通道策略" onclick="hideModal('channel_policy_modal')" class="dialog-close">
+          <svg xmlns="http://www.w3.org/2000/svg" style="width:18px; height:18px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" /></svg>
+        </button>
+      </div>
+      <div id="policy_error" role="alert" style="color: var(--danger); font-size: 13px; margin-bottom: 16px; padding: 8px 12px; background: rgba(244,63,94,0.1); border: 1px solid rgba(244,63,94,0.2); border-radius: 6px; display: none;"></div>
+      <form id="policy_form" onsubmit="saveChannelProfile(event)">
+        <div class="form-group" style="margin-bottom: 16px;">
+          <label class="form-label" for="policy_channel">作用通道</label>
+          <select id="policy_channel" class="input-field"></select>
+        </div>
+        <div class="form-group" style="margin-bottom: 16px;">
+          <label class="form-label" for="policy_alias">通道别名</label>
+          <input id="policy_alias" class="input-field" maxlength="20" placeholder="例如：日本-电商、泰国-社媒" autocomplete="off">
+          <p style="margin: 6px 0 0; font-size: 12px; color: var(--text-secondary); line-height: 1.5;">别名只显示在面板卡片上，不影响节点选择。</p>
+        </div>
+        <div class="form-group" style="margin-bottom: 16px;">
+          <label class="form-label" for="policy_country">固定国家</label>
+          <select id="policy_country" class="input-field">
+            <option value="">跟随全局（不锁定）</option>
+          </select>
+        </div>
+        <div class="form-group" style="margin-bottom: 16px;">
+          <label class="form-label">IP 出站类型</label>
+          <input type="hidden" id="policy_ip_type" value="all">
+          <div class="option-group" id="policy_ip_type_group">
+            <button type="button" class="option-card active" data-value="all" aria-pressed="true" onclick="setPolicyIpType('all')">
+              <div class="option-card-title">跟随全局</div><div class="option-card-desc">使用代理路由设置</div>
+            </button>
+            <button type="button" class="option-card" data-value="residential" aria-pressed="false" onclick="setPolicyIpType('residential')">
+              <div class="option-card-title">住宅 IP</div><div class="option-card-desc">优先运营商网络</div>
+            </button>
+            <button type="button" class="option-card" data-value="hosting" aria-pressed="false" onclick="setPolicyIpType('hosting')">
+              <div class="option-card-title">机房 IP</div><div class="option-card-desc">仅数据中心节点</div>
+            </button>
+          </div>
+        </div>
+        <div class="form-group" style="margin-bottom: 16px;">
+          <label class="form-label" for="policy_tag">节点标签关键词</label>
+          <input id="policy_tag" class="input-field" maxlength="24" placeholder="匹配节点 IP / 国家 / 编号，可留空" autocomplete="off">
+        </div>
+        <div class="form-group" style="margin-bottom: 8px;">
+          <label class="form-label" for="policy_prefer">选路优先级</label>
+          <select id="policy_prefer" class="input-field">
+            <option value="latency">优先低延迟</option>
+            <option value="score">优先评分</option>
+            <option value="speed">优先速度</option>
+          </select>
+        </div>
+        <div class="dialog-actions" style="display: flex; gap: 12px; justify-content: flex-end; margin-top: 22px;">
+          <button type="button" class="btn-secondary" onclick="hideModal('channel_policy_modal')">取消</button>
+          <button type="submit" id="policy_submit_btn" class="btn-primary" style="height: 40px; padding: 0 20px; font-weight: 600; border-radius: 8px;">保存策略</button>
+        </div>
+      </form>
+    </div>
+  </div>
   <div id="network_modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="network_modal_title" aria-hidden="true">
     <div class="modal-content" tabindex="-1" style="max-width: 480px;">
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 24px;">
@@ -5396,6 +5644,12 @@ function renderProxyChannels() {
     const name = document.createElement("span");
     name.className = "channel-name";
     name.textContent = ch.index === 0 ? "代理通道 #1（主）" : `代理通道 #${ch.index + 1}`;
+    if (ch.alias) {
+      const tag = document.createElement("span");
+      tag.className = "channel-alias-tag";
+      tag.textContent = ch.alias;
+      name.appendChild(tag);
+    }
 
     const url = document.createElement("code");
     url.className = "connection-value address";
@@ -5452,6 +5706,17 @@ function renderProxyChannels() {
     switchBtn.setAttribute("aria-label", `为代理通道 #${ch.index + 1} 切换节点`);
     switchBtn.addEventListener("click", () => openChannelNodePicker(ch.index));
 
+    let policyBtn = null;
+    if (!primary) {
+      policyBtn = document.createElement("button");
+      policyBtn.type = "button";
+      policyBtn.className = "channel-btn quiet";
+      policyBtn.textContent = "策略";
+      policyBtn.disabled = disabled || busy;
+      policyBtn.setAttribute("aria-label", `设置代理通道 #${ch.index + 1} 策略`);
+      policyBtn.addEventListener("click", () => openChannelPolicy(ch.index));
+    }
+
     const toggleBtn = document.createElement("button");
     toggleBtn.type = "button";
     toggleBtn.className = "channel-btn quiet";
@@ -5467,7 +5732,9 @@ function renderProxyChannels() {
       toggleBtn.addEventListener("click", () => toggleChannelConnection(ch.index, !disabled));
     }
 
-    actions.append(switchBtn, toggleBtn);
+    actions.append(switchBtn);
+    if (policyBtn) actions.append(policyBtn);
+    actions.append(toggleBtn);
     row.append(name, url, exit, status, actions);
     box.appendChild(row);
   });
@@ -5490,6 +5757,104 @@ function openChannelNodePicker(index) {
   if (search) search.value = "";
   renderChannelNodePicker();
   showModal("channel_node_modal", "#channel_node_list button");
+}
+
+let policyChannelIndex = 0;
+let policyIpType = "";
+
+function setPolicyIpType(value) {
+  policyIpType = value;
+  document.querySelectorAll("#policy_ip_type_group .option-card").forEach(card => {
+    const selected = card.getAttribute("data-value") === value;
+    card.setAttribute("aria-pressed", selected ? "true" : "false");
+    card.classList.toggle("active", selected);
+  });
+}
+
+function populatePolicyCountries(selected) {
+  const select = $("policy_country");
+  if (!select) return;
+  const countMap = {};
+  nodes.forEach(n => {
+    const code = String(n.country_short || "").trim().toUpperCase();
+    const c = translateCountry(n.country, code);
+    if (/^[A-Z]{2}$/.test(code) && c) countMap[code] = { name: c };
+  });
+  const countries = Object.keys(countMap).sort((a, b) => countMap[a].name.localeCompare(countMap[b].name, "zh-CN"));
+  let html = '<option value="">跟随全局（不锁定）</option>';
+  countries.forEach(code => {
+    html += `<option value="${esc(code)}">${esc(countryFlag(code))} ${esc(countMap[code].name)}</option>`;
+  });
+  select.innerHTML = html;
+  if (selected) select.value = selected;
+}
+
+function applyPolicyProfileToForm(index) {
+  const profiles = (state && state.channel_profiles) || {};
+  const profile = profiles[String(index)] || {};
+  $("policy_alias").value = profile.alias || "";
+  populatePolicyCountries(profile.force_country || "");
+  setPolicyIpType(profile.routing_ip_type || "");
+  $("policy_tag").value = profile.node_tag || "";
+  $("policy_prefer").value = profile.prefer || "latency";
+}
+
+function openChannelPolicy(index) {
+  policyChannelIndex = index;
+  const select = $("policy_channel");
+  if (select) {
+    select.textContent = "";
+    (state.proxy_channels || []).forEach(ch => {
+      if (ch.index === 0) return;
+      const opt = document.createElement("option");
+      opt.value = String(ch.index);
+      opt.textContent = `代理通道 #${ch.index + 1}${ch.alias ? "（" + ch.alias + "）" : ""}`;
+      if (ch.index === index) opt.selected = true;
+      select.appendChild(opt);
+    });
+    select.onchange = () => applyPolicyProfileToForm(parseInt(select.value, 10) || 0);
+  }
+  applyPolicyProfileToForm(index);
+  $("policy_error").style.display = "none";
+  showModal("channel_policy_modal", "#policy_alias");
+}
+
+async function saveChannelProfile(e) {
+  e.preventDefault();
+  const errorDiv = $("policy_error");
+  errorDiv.style.display = "none";
+  const submitBtn = $("policy_submit_btn");
+  const index = parseInt(($("policy_channel") || {}).value || policyChannelIndex, 10);
+  submitBtn.disabled = true;
+  submitBtn.textContent = "保存中...";
+  try {
+    const res = await fetchWithTimeout("./api/update_channel_profile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        index,
+        alias: $("policy_alias").value,
+        force_country: $("policy_country").value,
+        routing_ip_type: policyIpType,
+        node_tag: $("policy_tag").value,
+        prefer: $("policy_prefer").value,
+      })
+    }, 15000);
+    const data = await readJsonResponse(res, "保存通道策略失败");
+    if (res.ok && data.ok) {
+      hideModal("channel_policy_modal");
+      load();
+    } else {
+      errorDiv.textContent = data.error || "保存失败，请检查输入";
+      errorDiv.style.display = "block";
+    }
+  } catch (err) {
+    errorDiv.textContent = "连接服务器失败，请稍后重试";
+    errorDiv.style.display = "block";
+  } finally {
+    submitBtn.disabled = false;
+    submitBtn.textContent = "保存策略";
+  }
 }
 
 // 「管理 → 代理路由」里选定的 IP 出站类型，通道节点选择弹窗必须遵守，否则会被服务端拒绝连接。
@@ -6668,7 +7033,7 @@ async function saveCredentials(e) {
       submitBtn.textContent = "保存修改";
     }
   } catch (err) {
-    errorDivEl.textContent = "连接服务器失败，请稍后重试";
+    errorDivEl.textContent = (err && err.message) ? err.message : "连接服务器失败，请稍后重试";
     errorDivEl.style.display = "block";
     submitBtn.disabled = false;
     submitBtn.textContent = "保存修改";
@@ -6792,7 +7157,7 @@ async function saveNetwork(e) {
       submitBtn.textContent = "保存修改";
     }
   } catch (err) {
-    errorDivEl.textContent = "连接服务器失败，请稍后重试";
+    errorDivEl.textContent = (err && err.message) ? err.message : "连接服务器失败，请稍后重试";
     errorDivEl.style.display = "block";
     submitBtn.disabled = false;
     submitBtn.textContent = "保存修改";
@@ -7635,6 +8000,13 @@ class Handler(BaseHTTPRequestHandler):
                 channel_port = LOCAL_PROXY_PORT + extra_index
                 channel_ok = False
                 channel_err = ""
+                with channel_state_lock:
+                    channel = proxy_channels.get(extra_index)
+                    chan_snapshot = channel.snapshot() if channel is not None else None
+                alias = ""
+                if chan_snapshot:
+                    alias = str(chan_snapshot.get("alias") or "")
+                channel_name = f"本地代理网关 #{extra_index + 1}" + (f"（{alias}）" if alias else "")
                 if extra_index in extra_disabled:
                     channel_err = "已手动断开"
                 else:
@@ -7652,10 +8024,31 @@ class Handler(BaseHTTPRequestHandler):
                                 probe_sock.close()
                             except Exception:
                                 pass
+                details_parts = [f"监听: {LOCAL_PROXY_HOST}:{channel_port}", f"网卡 tun{extra_index}"]
+                daemon_alive = bool(chan_snapshot and chan_snapshot.get("worker_alive"))
+                listener_alive = bool(chan_snapshot and chan_snapshot.get("listener_alive"))
+                if chan_snapshot:
+                    if chan_snapshot.get("ip"):
+                        details_parts.append(f"出口 {chan_snapshot['ip']}")
+                    healthy_at = parse_int(chan_snapshot.get("last_healthy_at"))
+                    if healthy_at > 0:
+                        details_parts.append(f"上次心跳 {time.strftime('%H:%M:%S', time.localtime(healthy_at))}")
+                    failures = parse_int(chan_snapshot.get("consecutive_failures"))
+                    if failures > 0:
+                        details_parts.append(f"连续失败 {failures} 次")
+                    details_parts.append("守护线程运行中" if daemon_alive else "守护线程已停止")
+                    if not listener_alive and channel_ok:
+                        details_parts.append("监听线程异常")
+                    if chan_snapshot.get("status") == "error":
+                        channel_err = chan_snapshot.get("error") or channel_err
+                if not daemon_alive and extra_index not in extra_disabled:
+                    channel_ok = False
+                    if not channel_err:
+                        channel_err = "通道守护线程未运行"
                 proxy_services.append({
-                    "name": f"本地代理网关 #{extra_index + 1}",
+                    "name": channel_name,
                     "status": "running" if channel_ok else "stopped",
-                    "details": f"监听地址: {LOCAL_PROXY_HOST}:{channel_port}（tun{extra_index}）",
+                    "details": " · ".join(details_parts),
                     "error": channel_err,
                 })
             now = time.time()
@@ -8220,6 +8613,27 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     result = set_channel_disabled(index, effective_path == "/api/channel_disconnect")
                     self.send_json({"ok": True, "channel": result, "message": "已断开该通道" if result["disabled"] else "正在重新连接该通道"})
+            except ValueError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.CONFLICT)
+            except Exception as exc:
+                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+        elif effective_path == "/api/update_channel_profile":
+            try:
+                payload = self.read_json_body()
+                try:
+                    index = int(payload.get("index"))
+                except (TypeError, ValueError):
+                    self.send_json({"ok": False, "error": "通道序号无效"}, HTTPStatus.BAD_REQUEST)
+                    return
+                result = save_channel_profile(
+                    index,
+                    payload.get("alias"),
+                    payload.get("force_country"),
+                    payload.get("routing_ip_type"),
+                    payload.get("node_tag"),
+                    payload.get("prefer"),
+                )
+                self.send_json({"ok": True, "channel": result, "message": "通道策略已保存，将在下一次选路时生效"})
             except ValueError as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.CONFLICT)
             except Exception as exc:

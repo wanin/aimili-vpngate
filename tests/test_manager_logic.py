@@ -1962,7 +1962,7 @@ class ProxyServerConcurrencyTests(unittest.TestCase):
             mock.patch.object(
                 proxy_server,
                 "proxy_client",
-                side_effect=lambda client, address, dev="tun0": seen.append((client.name, address[0])),
+                side_effect=lambda client, address, dev="tun0", activity=None: seen.append((client.name, address[0])),
             ),
             mock.patch.object(proxy_server, "proxy_connection_sem", semaphore),
         ):
@@ -2038,6 +2038,53 @@ class UiRegressionTests(unittest.TestCase):
         html = manager.INDEX_HTML
         self.assertIn("grid-template-areas: \"node node action\" \"state latency action\";", html)
         self.assertIn("@media (max-width: 560px)", html)
+
+
+class ChannelProfileTests(unittest.TestCase):
+    def test_profiles_normalize_and_whitelist(self) -> None:
+        raw = {
+            "1": {"alias": "日本-电商★", "force_country": "JP", "routing_ip_type": "residential", "node_tag": "japan", "prefer": "score"},
+            "2": {"alias": "x", "force_country": "JP", "routing_ip_type": "bogus", "node_tag": "", "prefer": "bogus"},
+            "0": {"alias": "主通道不应保留"},
+        }
+        profiles = manager.normalize_channel_profiles(raw, 3)
+        self.assertIn("1", profiles)
+        p1 = profiles["1"]
+        self.assertEqual("日本-电商", p1["alias"])
+        self.assertEqual("JP", p1["force_country"])
+        self.assertEqual("residential", p1["routing_ip_type"])
+        self.assertEqual("japan", p1["node_tag"])
+        self.assertEqual("score", p1["prefer"])
+        self.assertEqual("", profiles["2"]["routing_ip_type"])
+        self.assertEqual("", profiles["2"]["prefer"])
+        self.assertNotIn("0", profiles)
+
+    def test_get_profile_defaults(self) -> None:
+        prof = manager.get_channel_profile(3, {})
+        self.assertEqual("", prof["alias"])
+        self.assertEqual("", prof["force_country"])
+        self.assertEqual("", prof["routing_ip_type"])
+        self.assertEqual("", prof["node_tag"])
+        self.assertEqual("", prof["prefer"])
+
+    def test_node_tag_match(self) -> None:
+        node = {"id": "KR_1", "ip": "1.2.3.4", "country": "Korea", "country_short": "KR"}
+        self.assertTrue(manager.node_matches_tag(node, "kr"))
+        self.assertTrue(manager.node_matches_tag(node, "1.2.3.4"))
+        self.assertFalse(manager.node_matches_tag(node, "jp"))
+
+    def test_activity_registry_isolated_by_port(self) -> None:
+        a = proxy_server.register_channel_activity(7941)
+        a["last_traffic"] = 123.0
+        self.assertEqual(123.0, proxy_server.channel_activity(7941)["last_traffic"])
+        self.assertEqual(0.0, proxy_server.channel_activity(7942)["last_traffic"])
+
+    def test_policy_modal_markup(self) -> None:
+        html = manager.INDEX_HTML
+        self.assertIn('id="channel_policy_modal"', html)
+        self.assertIn("saveChannelProfile", html)
+        self.assertIn("channel-alias-tag", html)
+        self.assertIn("./api/update_channel_profile", html)
 
 
 if __name__ == "__main__":

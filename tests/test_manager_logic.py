@@ -2045,7 +2045,8 @@ class ChannelProfileTests(unittest.TestCase):
         raw = {
             "1": {"alias": "日本-电商★", "force_country": "JP", "routing_ip_type": "residential", "node_tag": "japan", "prefer": "score"},
             "2": {"alias": "x", "force_country": "JP", "routing_ip_type": "bogus", "node_tag": "", "prefer": "bogus"},
-            "0": {"alias": "主通道不应保留"},
+            "0": {"alias": "主通道", "force_country": "KR"},
+            "9": {"alias": "超出条数不应保留"},
         }
         profiles = manager.normalize_channel_profiles(raw, 3)
         self.assertIn("1", profiles)
@@ -2057,7 +2058,9 @@ class ChannelProfileTests(unittest.TestCase):
         self.assertEqual("score", p1["prefer"])
         self.assertEqual("", profiles["2"]["routing_ip_type"])
         self.assertEqual("", profiles["2"]["prefer"])
-        self.assertNotIn("0", profiles)
+        self.assertIn("0", profiles)
+        self.assertEqual("主通道", profiles["0"]["alias"])
+        self.assertNotIn("9", profiles)
 
     def test_get_profile_defaults(self) -> None:
         prof = manager.get_channel_profile(3, {})
@@ -2072,6 +2075,73 @@ class ChannelProfileTests(unittest.TestCase):
         self.assertTrue(manager.node_matches_tag(node, "kr"))
         self.assertTrue(manager.node_matches_tag(node, "1.2.3.4"))
         self.assertFalse(manager.node_matches_tag(node, "jp"))
+
+    def test_effective_config_inherits_global_when_profile_empty(self) -> None:
+        ui_cfg = {
+            "routing_mode": "favorites",
+            "force_country": "KR",
+            "routing_ip_type": "hosting",
+            "favorite_node_ids": ["node-a"],
+            "fixed_node_id": "node-a",
+            "channel_profiles": {},
+        }
+        eff, _prof, independent = manager.effective_channel_config(1, ui_cfg)
+        self.assertFalse(independent)
+        self.assertEqual(eff["routing_mode"], "favorites")
+        self.assertEqual(eff["force_country"], "KR")
+        self.assertEqual(eff["routing_ip_type"], "hosting")
+        self.assertEqual(eff["favorite_node_ids"], ["node-a"])
+
+    def test_effective_config_independent_country_detaches_global_favorites(self) -> None:
+        ui_cfg = {
+            "routing_mode": "favorites",
+            "force_country": "KR",
+            "routing_ip_type": "hosting",
+            "favorite_node_ids": ["node-a"],
+            "fixed_node_id": "node-a",
+            "channel_profiles": {
+                "2": {"alias": "", "force_country": "JP", "routing_ip_type": "", "node_tag": "", "prefer": ""}
+            },
+        }
+        eff, _prof, independent = manager.effective_channel_config(2, ui_cfg)
+        self.assertTrue(independent)
+        self.assertEqual(eff["routing_mode"], "fixed_region")
+        self.assertEqual(eff["force_country"], "JP")
+        self.assertEqual(eff["favorite_node_ids"], [])
+        self.assertNotIn("fixed_node_id", eff)
+
+    def test_effective_config_ip_only_resets_region_to_auto(self) -> None:
+        ui_cfg = {
+            "routing_mode": "fixed_region",
+            "force_country": "KR",
+            "routing_ip_type": "all",
+            "channel_profiles": {
+                "1": {"alias": "", "force_country": "", "routing_ip_type": "residential", "node_tag": "", "prefer": ""}
+            },
+        }
+        eff, _prof, independent = manager.effective_channel_config(1, ui_cfg)
+        self.assertTrue(independent)
+        self.assertEqual(eff["routing_mode"], "auto")
+        self.assertEqual(eff["force_country"], "")
+        self.assertEqual(eff["routing_ip_type"], "residential")
+
+    def test_channel_validation_rejects_wrong_country_tag_and_non_favorite(self) -> None:
+        kr_node = {"id": "KR_1", "ip": "1.2.3.4", "country": "Korea", "country_short": "KR", "ip_type": "hosting"}
+        jp_node = {"id": "JP_1", "ip": "5.6.7.8", "country": "Japan", "country_short": "JP", "ip_type": "hosting"}
+
+        region_cfg = {"channel_profiles": {"1": {"force_country": "JP", "routing_ip_type": "", "node_tag": "", "prefer": ""}}}
+        with self.assertRaises(RuntimeError):
+            manager.validate_channel_node_allowed(kr_node, 1, region_cfg)
+        manager.validate_channel_node_allowed(jp_node, 1, region_cfg)
+
+        tag_cfg = {"channel_profiles": {"1": {"force_country": "", "routing_ip_type": "", "node_tag": "jp", "prefer": ""}}}
+        with self.assertRaises(RuntimeError):
+            manager.validate_channel_node_allowed(kr_node, 1, tag_cfg)
+
+        fav_cfg = {"routing_mode": "favorites", "favorite_node_ids": ["JP_1"], "channel_profiles": {}}
+        manager.validate_channel_node_allowed(jp_node, 1, fav_cfg)
+        with self.assertRaises(RuntimeError):
+            manager.validate_channel_node_allowed(kr_node, 1, fav_cfg)
 
     def test_activity_registry_isolated_by_port(self) -> None:
         a = proxy_server.register_channel_activity(7941)

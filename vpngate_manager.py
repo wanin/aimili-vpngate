@@ -157,7 +157,7 @@ def _clean_channel_text(value: Any, limit: int) -> str:
 
 
 def normalize_channel_profiles(raw: Any, count: int | None = None) -> dict[str, dict[str, str]]:
-    """归一化每通道独立策略：{ "1": {alias, force_country, routing_ip_type, node_tag, prefer} }。"""
+    """归一化每通道独立策略：{ "0": {...}, "1": {...}, ... }，0 为主连接通道。"""
     if not isinstance(raw, dict):
         return {}
     upper = MAX_PROXY_CHANNELS - 1 if count is None else max(0, min(MAX_PROXY_CHANNELS - 1, int(count) - 1))
@@ -167,7 +167,7 @@ def normalize_channel_profiles(raw: Any, count: int | None = None) -> dict[str, 
             index = int(key)
         except (TypeError, ValueError):
             continue
-        if not (1 <= index <= upper) or not isinstance(value, dict):
+        if not (0 <= index <= upper) or not isinstance(value, dict):
             continue
         ip_type = str(value.get("routing_ip_type") or "").strip()
         if ip_type not in _CHANNEL_PROFILE_IP_TYPES:
@@ -202,6 +202,47 @@ def get_channel_profile(index: int, ui_cfg: dict[str, Any]) -> dict[str, str]:
         "node_tag": _clean_channel_text(profile.get("node_tag"), 24),
         "prefer": str(profile.get("prefer") or "").strip(),
     }
+
+
+def effective_channel_config(
+    index: int, ui_cfg: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, str], bool]:
+    """解析某条通道最终生效的选路配置。
+
+    全局配置作为基线；通道策略按字段覆盖。通道一旦配置了国家 / IP 类型 / 标签中
+    任意一项，即视为独立通道：不再继承全局收藏列表、固定地区或固定节点约束，
+    仅按自身约束选路；策略全空时完全跟随全局。
+
+    返回 (生效配置, 通道策略, 是否独立)。
+    """
+    profile = get_channel_profile(index, ui_cfg)
+    eff = dict(ui_cfg)
+    independent = bool(
+        profile["force_country"] or profile["routing_ip_type"] or profile["node_tag"]
+    )
+    if independent:
+        if profile["force_country"]:
+            eff["routing_mode"] = "fixed_region"
+            eff["force_country"] = profile["force_country"]
+        else:
+            eff["routing_mode"] = "auto"
+            eff["force_country"] = ""
+        if profile["routing_ip_type"]:
+            eff["routing_ip_type"] = profile["routing_ip_type"]
+        # 独立通道不继承全局收藏 / 固定节点。
+        eff["favorite_node_ids"] = []
+        eff.pop("fixed_node_id", None)
+    return eff, profile, independent
+
+
+def validate_channel_node_allowed(
+    node: dict[str, Any], index: int, ui_cfg: dict[str, Any]
+) -> None:
+    """按通道生效规则校验目标节点是否允许连接（含标签关键词）。"""
+    eff, profile, _independent = effective_channel_config(index, ui_cfg)
+    validate_node_allowed_by_routing(node, eff)
+    if profile["node_tag"] and not node_matches_tag(node, profile["node_tag"]):
+        raise RuntimeError("节点不符合该通道的标签关键词")
 
 
 def ports_conflict(web_port: Any, proxy_port: Any) -> bool:
@@ -2084,7 +2125,7 @@ def build_proxy_channels_state(
         "latency_ms": parse_int(current_state.get("proxy_latency_ms")),
         "primary": True,
         "disabled": False,
-        "alias": "",
+        "alias": get_channel_profile(0, load_ui_config())["alias"],
         "last_healthy_at": 0.0,
         "consecutive_failures": 0,
         "worker_alive": False,
@@ -2160,13 +2201,7 @@ def channel_node_candidates(index: int, ui_cfg: dict[str, Any]) -> list[dict[str
         if channel and channel.failed_node_id and time.time() - channel.failed_at < CHANNEL_NODE_COOLDOWN_SECONDS:
             failed_id = channel.failed_node_id
 
-    profile = get_channel_profile(index, ui_cfg)
-    effective_cfg = dict(ui_cfg)
-    if profile["force_country"]:
-        effective_cfg["routing_mode"] = "fixed_region"
-        effective_cfg["force_country"] = profile["force_country"]
-    if profile["routing_ip_type"]:
-        effective_cfg["routing_ip_type"] = profile["routing_ip_type"]
+    eff, profile, _independent = effective_channel_config(index, ui_cfg)
 
     candidates = [
         node for node in nodes
@@ -2175,7 +2210,7 @@ def channel_node_candidates(index: int, ui_cfg: dict[str, Any]) -> list[dict[str
         and str(node.get("id") or "") != failed_id
         and node_matches_tag(node, profile["node_tag"])
     ]
-    candidates = apply_routing_filters(candidates, effective_cfg)
+    candidates = apply_routing_filters(candidates, eff)
     candidates.sort(key=channel_prefer_key(profile["prefer"]))
     return candidates
 
@@ -2450,13 +2485,18 @@ def apply_proxy_channel_count(count: int) -> dict[str, Any]:
     return {"count": count, "started": started, "stopping": stopping, "message": message}
 
 
-def _require_extra_channel(index: int) -> tuple[int, dict[str, Any]]:
+def _require_channel_index(index: int) -> tuple[int, dict[str, Any]]:
     ui_cfg = load_ui_config()
     count = normalize_channel_count(ui_cfg.get("proxy_channel_count"))
+    if index < 0 or index >= count:
+        raise ValueError("该通道未启用，请先在代理设置里提高代理状态条数")
+    return count, ui_cfg
+
+
+def _require_extra_channel(index: int) -> tuple[int, dict[str, Any]]:
+    count, ui_cfg = _require_channel_index(index)
     if index < 1:
         raise ValueError("主连接请使用顶部的断开连接按钮")
-    if index >= count:
-        raise ValueError("该通道未启用，请先在代理设置里提高代理状态条数")
     return count, ui_cfg
 
 
@@ -2473,6 +2513,7 @@ def switch_channel_node(index: int, node_id: str) -> dict[str, Any]:
         raise ValueError("节点不存在或已被移除")
     if node.get("probe_status") != "available":
         raise ValueError("该节点当前不可用，请换一个")
+    validate_channel_node_allowed(node, index, ui_cfg)
     if active_openvpn_node_id and active_openvpn_node_id == node_id:
         raise ValueError("该节点正被主连接使用，请换一个")
     with channel_state_lock:
@@ -2525,7 +2566,7 @@ def save_channel_profile(
     node_tag: Any,
     prefer: Any,
 ) -> dict[str, Any]:
-    count, ui_cfg = _require_extra_channel(index)
+    count, ui_cfg = _require_channel_index(index)
     ip_type = str(routing_ip_type or "").strip()
     if ip_type not in _CHANNEL_PROFILE_IP_TYPES:
         ip_type = ""
@@ -2553,6 +2594,9 @@ def save_channel_profile(
         if channel is not None:
             channel.alias = profile["alias"]
             channel.reconnect_requested = True
+    if index == 0:
+        eff, _profile, _ind = effective_channel_config(0, ui_cfg)
+        enforce_active_node_allowed_by_routing(eff, "主通道策略已更新")
     log_to_json("INFO", "Proxy", f"通道 {index} 策略已更新：{profile}")
     return {"index": index, "profile": profiles.get(str(index), {})}
 
@@ -2850,6 +2894,33 @@ def enforce_active_node_allowed_by_routing(ui_cfg: dict[str, Any], reason: str =
             threading.Thread(target=auto_switch_node, daemon=True).start()
         return msg
 
+
+def enforce_channels_allowed_by_routing(ui_cfg: dict[str, Any], reason: str = "路由规则已更新") -> None:
+    """全局规则变更后，按各通道生效策略重算：不合规的活动通道断开并触发重选。"""
+    nodes = read_nodes()
+    offenders: list[tuple[int, ProxyChannel, str, Exception]] = []
+    with channel_state_lock:
+        for index, channel in list(proxy_channels.items()):
+            node_id = str(channel.node_id or "")
+            if not node_id:
+                continue
+            active_node = next((item for item in nodes if item.get("id") == node_id), None)
+            try:
+                if active_node is None:
+                    raise RuntimeError("活动节点已不在节点列表中")
+                validate_channel_node_allowed(active_node, index, ui_cfg)
+            except Exception as exc:
+                offenders.append((index, channel, node_id, exc))
+    for index, channel, node_id, exc in offenders:
+        msg = f"{reason}，通道 #{index + 1} 节点 {node_id} 不符合新规则，正在重选: {exc}"
+        log_to_json("WARNING", "Routing", msg)
+        stop_proxy_channel(channel)
+        with channel_state_lock:
+            channel.desired_node_id = ""
+            channel.reconnect_requested = True
+        channel.set_status("error", msg[:300], node_id=node_id)
+
+
 def reconnect_fixed_node_if_needed(ui_cfg: dict[str, Any]) -> bool:
     if ui_cfg.get("routing_mode") != "fixed_ip" or active_openvpn_running():
         return False
@@ -3059,8 +3130,9 @@ def auto_switch_node(attempt: int = 0) -> None:
         print("[自动切换] 连接已禁用，不进行自动切换。", flush=True)
         return
 
-    routing_mode = ui_cfg.get("routing_mode", "auto")
-    target_country = ui_cfg.get("force_country", "")
+    eff, primary_profile, _ind = effective_channel_config(0, ui_cfg)
+    routing_mode = eff.get("routing_mode", "auto")
+    target_country = eff.get("force_country", "")
 
     if routing_mode == "fixed_ip":
         print("[自动切换] 当前处于固定 IP 模式，不进行自动连接或切换。", flush=True)
@@ -3071,14 +3143,15 @@ def auto_switch_node(attempt: int = 0) -> None:
         nodes = read_nodes()
         channel_usage = proxy_channel_node_usage()
         candidates = [
-            n for n in nodes 
-            if n.get("probe_status") == "available" 
+            n for n in nodes
+            if n.get("probe_status") == "available"
             and not n.get("active")
             and str(n.get("id") or "") not in channel_usage
+            and node_matches_tag(n, primary_profile["node_tag"])
         ]
-        candidates = apply_routing_filters(candidates, ui_cfg)
-            
-        candidates.sort(key=lambda n: (parse_int(n.get("latency_ms")) or 999999, -parse_int(n.get("score"))))
+        candidates = apply_routing_filters(candidates, eff)
+
+        candidates.sort(key=channel_prefer_key(primary_profile["prefer"]))
         
     if candidates:
         next_node = candidates[0]
@@ -3131,11 +3204,12 @@ def connect_node(node_id: str, *, automatic: bool = False) -> str:
         if not node or node.get("probe_status") != "available":
             raise NodeNotReady("该节点还没有通过检测，请选择已可用的节点")
         ui_cfg = load_ui_config()
+        eff, _primary_profile, _ind = effective_channel_config(0, ui_cfg)
         if automatic and (not ui_cfg.get("connection_enabled", True) or active_openvpn_running()):
             raise ConnectionCancelled("连接状态已改变")
-        if automatic and ui_cfg.get("routing_mode") == "fixed_ip" and ui_cfg.get("fixed_node_id") != node_id:
+        if automatic and eff.get("routing_mode") == "fixed_ip" and eff.get("fixed_node_id") != node_id:
             raise ConnectionCancelled("固定节点已改变")
-        validate_node_allowed_by_routing(node, ui_cfg)
+        validate_channel_node_allowed(node, 0, ui_cfg)
         used_by = proxy_channel_node_usage().get(node_id) or []
         if used_by:
             raise ValueError(f"该节点正被代理通道 #{used_by[0] + 1} 使用，请先切换该通道")
@@ -4788,6 +4862,7 @@ INDEX_HTML = r"""<!doctype html>
         <div class="form-group" style="margin-bottom: 16px;">
           <label class="form-label" for="policy_channel">作用通道</label>
           <select id="policy_channel" class="input-field"></select>
+          <p id="policy_mode_hint" style="margin: 6px 0 0; font-size: 12px; color: var(--text-secondary); line-height: 1.5;"></p>
         </div>
         <div class="form-group" style="margin-bottom: 16px;">
           <label class="form-label" for="policy_alias">通道别名</label>
@@ -5706,16 +5781,13 @@ function renderProxyChannels() {
     switchBtn.setAttribute("aria-label", `为代理通道 #${ch.index + 1} 切换节点`);
     switchBtn.addEventListener("click", () => openChannelNodePicker(ch.index));
 
-    let policyBtn = null;
-    if (!primary) {
-      policyBtn = document.createElement("button");
-      policyBtn.type = "button";
-      policyBtn.className = "channel-btn quiet";
-      policyBtn.textContent = "策略";
-      policyBtn.disabled = disabled || busy;
-      policyBtn.setAttribute("aria-label", `设置代理通道 #${ch.index + 1} 策略`);
-      policyBtn.addEventListener("click", () => openChannelPolicy(ch.index));
-    }
+    let policyBtn = document.createElement("button");
+    policyBtn.type = "button";
+    policyBtn.className = "channel-btn quiet";
+    policyBtn.textContent = "策略";
+    policyBtn.disabled = disabled || busy;
+    policyBtn.setAttribute("aria-label", `设置代理通道 #${ch.index + 1} 策略`);
+    policyBtn.addEventListener("click", () => openChannelPolicy(ch.index));
 
     const toggleBtn = document.createElement("button");
     toggleBtn.type = "button";
@@ -5762,6 +5834,14 @@ function openChannelNodePicker(index) {
 let policyChannelIndex = 0;
 let policyIpType = "";
 
+function currentFormProfile() {
+  return {
+    force_country: $("policy_country") ? $("policy_country").value : "",
+    routing_ip_type: policyIpType,
+    node_tag: $("policy_tag") ? $("policy_tag").value : ""
+  };
+}
+
 function setPolicyIpType(value) {
   policyIpType = value;
   document.querySelectorAll("#policy_ip_type_group .option-card").forEach(card => {
@@ -5769,6 +5849,7 @@ function setPolicyIpType(value) {
     card.setAttribute("aria-pressed", selected ? "true" : "false");
     card.classList.toggle("active", selected);
   });
+  refreshPolicyHint(currentFormProfile());
 }
 
 function populatePolicyCountries(selected) {
@@ -5789,6 +5870,15 @@ function populatePolicyCountries(selected) {
   if (selected) select.value = selected;
 }
 
+function refreshPolicyHint(profile) {
+  const hint = $("policy_mode_hint");
+  if (!hint) return;
+  const independent = Boolean(profile.force_country || profile.routing_ip_type || profile.node_tag);
+  hint.textContent = independent
+    ? "已配置独立约束：该通道不再跟随全局收藏 / 锁定地区，按下面的国家、IP 类型、标签选路。"
+    : "未配置独立约束：该通道完全跟随「管理 → 代理路由」的全局设置。";
+}
+
 function applyPolicyProfileToForm(index) {
   const profiles = (state && state.channel_profiles) || {};
   const profile = profiles[String(index)] || {};
@@ -5797,6 +5887,7 @@ function applyPolicyProfileToForm(index) {
   setPolicyIpType(profile.routing_ip_type || "");
   $("policy_tag").value = profile.node_tag || "";
   $("policy_prefer").value = profile.prefer || "latency";
+  refreshPolicyHint(profile);
 }
 
 function openChannelPolicy(index) {
@@ -5805,16 +5896,22 @@ function openChannelPolicy(index) {
   if (select) {
     select.textContent = "";
     (state.proxy_channels || []).forEach(ch => {
-      if (ch.index === 0) return;
       const opt = document.createElement("option");
       opt.value = String(ch.index);
-      opt.textContent = `代理通道 #${ch.index + 1}${ch.alias ? "（" + ch.alias + "）" : ""}`;
+      const label = ch.index === 0 ? "主连接（代理通道 #1）" : `代理通道 #${ch.index + 1}`;
+      opt.textContent = `${label}${ch.alias ? "（" + ch.alias + "）" : ""}`;
       if (ch.index === index) opt.selected = true;
       select.appendChild(opt);
     });
-    select.onchange = () => applyPolicyProfileToForm(parseInt(select.value, 10) || 0);
+    select.onchange = () => {
+      applyPolicyProfileToForm(parseInt(select.value, 10) || 0);
+    };
   }
   applyPolicyProfileToForm(index);
+  const countrySelect = $("policy_country");
+  if (countrySelect) countrySelect.onchange = () => refreshPolicyHint(currentFormProfile());
+  const tagInput = $("policy_tag");
+  if (tagInput) tagInput.oninput = () => refreshPolicyHint(currentFormProfile());
   $("policy_error").style.display = "none";
   showModal("channel_policy_modal", "#policy_alias");
 }
@@ -5871,8 +5968,7 @@ function routingIpTypeLabel() {
 }
 
 // 与服务端 matches_routing_ip_type() 保持一致：住宅需中高置信度的 residential/mobile，机房仅认 hosting。
-function nodeMatchesRoutingIpType(node) {
-  const mode = currentRoutingIpType();
+function nodeMatchesIpType(node, mode) {
   if (mode === "all") return true;
   if (!node) return false;
   const ipType = node.ip_type;
@@ -5883,6 +5979,50 @@ function nodeMatchesRoutingIpType(node) {
   return ipType === "hosting";
 }
 
+function nodeMatchesRoutingIpType(node) {
+  return nodeMatchesIpType(node, currentRoutingIpType());
+}
+
+function nodeMatchesCountryJs(node, country) {
+  const target = String(country || "").trim().toUpperCase();
+  if (!target) return true;
+  if (/^[A-Z]{2}$/.test(target) && String(node.country_short || "").trim().toUpperCase() === target) {
+    return true;
+  }
+  return translateCountry(node.country, node.country_short).toLowerCase() === translateCountry(target, target).toLowerCase();
+}
+
+function nodeMatchesTagJs(node, tag) {
+  const kw = String(tag || "").trim().toLowerCase();
+  if (!kw) return true;
+  const hay = [node.id, node.ip, node.remote_host, node.country, node.country_short].join(" ").toLowerCase();
+  return hay.indexOf(kw) >= 0;
+}
+
+// 与服务端 effective_channel_config() 对齐：全局为基线，策略非空即独立，脱离全局收藏/固定地区。
+function channelEffective(index) {
+  const profile = (state && state.channel_profiles && state.channel_profiles[String(index)]) || {};
+  const independent = Boolean(profile.force_country || profile.routing_ip_type || profile.node_tag);
+  const eff = {
+    routing_mode: state.routing_mode || "auto",
+    force_country: state.force_country || "",
+    routing_ip_type: state.routing_ip_type || "all",
+    favorite_node_ids: state.favorite_node_ids || []
+  };
+  if (independent) {
+    if (profile.force_country) {
+      eff.routing_mode = "fixed_region";
+      eff.force_country = profile.force_country;
+    } else {
+      eff.routing_mode = "auto";
+      eff.force_country = "";
+    }
+    if (profile.routing_ip_type) eff.routing_ip_type = profile.routing_ip_type;
+    eff.favorite_node_ids = [];
+  }
+  return { eff, profile, independent };
+}
+
 function renderChannelNodePicker() {
   const box = $("channel_node_list");
   if (!box) return;
@@ -5891,9 +6031,15 @@ function renderChannelNodePicker() {
   const searchBox = $("channel_node_search");
   const keyword = (searchBox && searchBox.value ? searchBox.value : "").trim().toLowerCase();
   const countBox = $("channel_node_count");
-  const ipTypeMode = currentRoutingIpType();
+  const { eff, profile } = channelEffective(index);
+  const ipTypeMode = eff.routing_ip_type === "residential" || eff.routing_ip_type === "hosting" ? eff.routing_ip_type : "all";
+  const favorites = eff.routing_mode === "favorites" ? new Set(eff.favorite_node_ids || []) : null;
   const candidates = nodes
-    .filter(n => n && n.probe_status === "available" && !used.has(n.id) && nodeMatchesRoutingIpType(n))
+    .filter(n => n && n.probe_status === "available" && !used.has(n.id)
+      && nodeMatchesIpType(n, ipTypeMode)
+      && nodeMatchesCountryJs(n, eff.force_country)
+      && nodeMatchesTagJs(n, profile.node_tag)
+      && (!favorites || favorites.has(n.id)))
     .sort((a, b) => (parseInt(a.latency_ms, 10) || 999999) - (parseInt(b.latency_ms, 10) || 999999));
   const pool = keyword
     ? candidates.filter(n => {
@@ -5916,7 +6062,8 @@ function renderChannelNodePicker() {
     } else if (ipTypeMode === "all") {
       empty.textContent = "暂无可用节点（可能都在被其他通道占用或已被过滤），请稍后再试。";
     } else {
-      empty.textContent = `当前只显示${routingIpTypeLabel()}节点，暂无符合的出站节点；如需全部节点，请在「管理 → 代理路由」把 IP 出站类型改为「全部」。`;
+      const labelText = ipTypeMode === "residential" ? "住宅 IP" : "机房 IP";
+      empty.textContent = `当前只显示${labelText}节点，暂无符合的出站节点；如需全部节点，请在通道策略或「管理 → 代理路由」把 IP 出站类型改为「全部」。`;
     }
     box.appendChild(empty);
     return;
@@ -8398,6 +8545,7 @@ class Handler(BaseHTTPRequestHandler):
                     write_json(auth_file, ui_cfg)
 
                 policy_message = enforce_active_node_allowed_by_routing(ui_cfg, "路由设置已更新")
+                enforce_channels_allowed_by_routing(ui_cfg, "路由设置已更新")
                 
                 port_changed = new_proxy_port_int != expected_proxy_port
                 count_changed = new_channel_count_int != expected_channel_count
@@ -8458,6 +8606,7 @@ class Handler(BaseHTTPRequestHandler):
                     write_json(auth_file, ui_cfg)
 
                 policy_message = enforce_active_node_allowed_by_routing(ui_cfg, "出站路由配置已更新")
+                enforce_channels_allowed_by_routing(ui_cfg, "出站路由配置已更新")
                 
                 self.send_json({"ok": True, "message": policy_message or "出站路由配置更新成功，已即时生效！"})
             except Exception as exc:

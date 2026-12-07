@@ -1575,6 +1575,25 @@ def cleanup_stale_configs(now: float | None = None) -> None:
             continue
 
 
+def classify_openvpn_level(line_str: str) -> str:
+    """把单行 OpenVPN 输出映射成日志级别。
+
+    部分节点服务端会推送 dhcp-option / redirect-gateway，客户端在
+    PUSH-OPTIONS 上下文里直接忽略这类选项，隧道仍能正常建立；它们带
+    有 "Options error" 字样但并非真故障，先识别为 INFO，避免污染 ERROR 日志。
+    """
+    lower = line_str.lower()
+    harmless_option = "dhcp-option" in lower or "redirect-gateway" in lower
+    pushed_context = "push" in lower and "context" in lower
+    if harmless_option and pushed_context:
+        return "INFO"
+    if "error" in lower or "failed" in lower or "cannot" in lower or "fatal" in lower or "permission denied" in lower:
+        return "ERROR"
+    if "warning" in lower or "warn" in lower or "deprecated" in lower:
+        return "WARNING"
+    return "INFO"
+
+
 def update_handshake_status(line_lower: str) -> None:
     status_map = {
         "resolving": ("解析域名", "正在解析服务器域名与 IP 地址..."),
@@ -1769,12 +1788,7 @@ def run_openvpn_until_ready(
             else:
                 if keep_alive:
                     print(f"[OpenVPN] {line_str}", flush=True)
-                    level = "INFO"
-                    line_lower = line_str.lower()
-                    if "error" in line_lower or "failed" in line_lower or "cannot" in line_lower or "fatal" in line_lower or "permission denied" in line_lower:
-                        level = "ERROR"
-                    elif "warning" in line_lower or "warn" in line_lower or "deprecated" in line_lower:
-                        level = "WARNING"
+                    level = classify_openvpn_level(line_str)
                     log_to_json(level, "VPN", f"[OpenVPN] {line_str}")
         if not startup_done[0]:
             lines.put(None)
@@ -1827,12 +1841,7 @@ def run_openvpn_until_ready(
 
     # Bulk write accumulated startup logs
     for line_str in openvpn_logs:
-        level = "INFO"
-        line_lower = line_str.lower()
-        if "error" in line_lower or "failed" in line_lower or "cannot" in line_lower or "fatal" in line_lower or "permission denied" in line_lower:
-            level = "ERROR"
-        elif "warning" in line_lower or "warn" in line_lower or "deprecated" in line_lower:
-            level = "WARNING"
+        level = classify_openvpn_level(line_str)
         log_to_json(level, "VPN", f"[OpenVPN] {line_str}")
 
     if not ok and not cancelled:

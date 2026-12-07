@@ -40,7 +40,7 @@ RUN mkdir -p /data \
     && python3 -m py_compile vpngate_manager.py vpn_utils.py proxy_server.py snapshot_utils.py auth_store.py panel_access.py update_check.py web_update.py
 
 VOLUME ["/data"]
-EXPOSE 8787/tcp 7928-7937/tcp
+EXPOSE 8787/tcp 7928-7947/tcp
 STOPSIGNAL SIGTERM
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \

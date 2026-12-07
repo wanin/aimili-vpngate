@@ -1,6 +1,6 @@
 # 多代理通道改造说明（V2.2.0）
 
-基于 `OpenMili/aimili-vpngate` main 分支（V2.1.10）修改：面板「代理状态」可显示多條，端口从基础端口（默认 7928）往后顺延，每条通道一条独立 OpenVPN 隧道、独立出口 IP；「管理 → 代理与路由」新增「代理状态条数（1-10）」。
+基于 `OpenMili/aimili-vpngate` main 分支（V2.1.10）修改：面板「代理状态」可显示多條，端口从基础端口（默认 7928）往后顺延，每条通道一条独立 OpenVPN 隧道、独立出口 IP；「管理 → 代理与路由」新增「代理状态条数（1-20）」。
 
 ## 改动文件
 
@@ -10,7 +10,7 @@
 | `vpngate_manager.py` | 新增 `ProxyChannel` / 通道调度线程 / 通道节点选择 / 通道状态输出；策略路由支持自定义表号与优先级；`check_proxy_health(port, dev)`；配置项 `proxy_channel_count`；`/api/update_settings` 校验与保存；面板连接卡片渲染多通道；代理与路由弹窗新增条数设置 |
 | `tests/test_manager_logic.py` | 适配 `proxy_client` 新签名，新增 5 个多通道用例（端口顺延、条数边界、候选节点排除、监听器绑定、设备号预留） |
 | `README.md` | 新增「5. 多代理通道」章节 |
-| `Dockerfile` | `EXPOSE 8787/tcp 7928-7937/tcp` |
+| `Dockerfile` | `EXPOSE 8787/tcp 7928-7947/tcp` |
 
 ## 端口与设备对应
 

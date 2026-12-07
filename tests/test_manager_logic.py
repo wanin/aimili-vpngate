@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import http.client
+import inspect
 import socket
 import time
 import json
@@ -1962,7 +1963,7 @@ class ProxyServerConcurrencyTests(unittest.TestCase):
             mock.patch.object(
                 proxy_server,
                 "proxy_client",
-                side_effect=lambda client, address, dev="tun0", activity=None: seen.append((client.name, address[0])),
+                side_effect=lambda client, address, dev="tun0", activity=None, port=None: seen.append((client.name, address[0])),
             ),
             mock.patch.object(proxy_server, "proxy_connection_sem", semaphore),
         ):
@@ -2069,6 +2070,52 @@ class ChannelProfileTests(unittest.TestCase):
         self.assertEqual("", prof["routing_ip_type"])
         self.assertEqual("", prof["node_tag"])
         self.assertEqual("", prof["prefer"])
+        self.assertEqual(0, prof["rotate_interval_minutes"])
+
+    def test_rotate_interval_normalization(self) -> None:
+        self.assertEqual(0, manager.normalize_rotate_minutes(0))
+        self.assertEqual(0, manager.normalize_rotate_minutes(-7))
+        self.assertEqual(0, manager.normalize_rotate_minutes("abc"))
+        self.assertEqual(0, manager.normalize_rotate_minutes(None))
+        self.assertEqual(5, manager.normalize_rotate_minutes(2))
+        self.assertEqual(1440, manager.normalize_rotate_minutes(99999))
+        self.assertEqual(30, manager.normalize_rotate_minutes("30"))
+        raw = {"1": {"rotate_interval_minutes": "25"}}
+        profiles = manager.normalize_channel_profiles(raw, 3)
+        self.assertEqual(25, profiles["1"]["rotate_interval_minutes"])
+        raw2 = {"1": {"rotate_interval_minutes": 4}}
+        self.assertEqual(5, manager.normalize_channel_profiles(raw2, 3)["1"]["rotate_interval_minutes"])
+
+    def test_manual_blacklist_persists_until_removed(self) -> None:
+        node = {"id": "JP_1.2.3.4_1194_tcp", "ip": "1.2.3.4", "country": "Japan"}
+        manager.mark_blacklisted(node, "手动拉黑", manual=True)
+        self.assertIn("JP_1.2.3.4_1194_tcp", manager.load_blacklist())
+        entries = manager.blacklist_entries()
+        self.assertEqual(1, len(entries))
+        self.assertTrue(entries[0]["manual"])
+        self.assertEqual(0, entries[0]["until"])
+
+        manager.unblacklist_node("JP_1.2.3.4_1194_tcp")
+        self.assertNotIn("JP_1.2.3.4_1194_tcp", manager.load_blacklist())
+        self.assertEqual([], manager.blacklist_entries())
+
+    def test_auto_blacklist_entry_expires(self) -> None:
+        node = {"id": "KR_5.6.7.8_995_udp", "ip": "5.6.7.8", "country": "Korea"}
+        manager.mark_blacklisted(node, "代理连通性检测失败", manual=False)
+        self.assertIn("KR_5.6.7.8_995_udp", manager.load_blacklist())
+        # 把到期时间拨到过去，重新加载应被自动剔除。
+        bl = manager.load_blacklist()
+        bl["KR_5.6.7.8_995_udp"]["until"] = 1.0
+        manager.write_json(manager.BLACKLIST_FILE, bl)
+        self.assertNotIn("KR_5.6.7.8_995_udp", manager.load_blacklist())
+
+    def test_clear_blacklist_removes_all(self) -> None:
+        manager.mark_blacklisted({"id": "A_1.1.1.1_tcp", "ip": "1.1.1.1"}, "手动拉黑", manual=True)
+        manager.mark_blacklisted({"id": "B_2.2.2.2_tcp", "ip": "2.2.2.2"}, "失败", manual=False)
+        self.assertEqual(2, len(manager.load_blacklist()))
+        manager.clear_blacklist()
+        self.assertEqual({}, manager.load_blacklist())
+        self.assertEqual([], manager.blacklist_entries())
 
     def test_node_tag_match(self) -> None:
         node = {"id": "KR_1", "ip": "1.2.3.4", "country": "Korea", "country_short": "KR"}
@@ -2155,6 +2202,127 @@ class ChannelProfileTests(unittest.TestCase):
         self.assertIn("saveChannelProfile", html)
         self.assertIn("channel-alias-tag", html)
         self.assertIn("./api/update_channel_profile", html)
+
+
+class ProxyAuthTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.patchers = [
+            mock.patch.object(manager, "DATA_DIR", Path(self.temp_dir.name)),
+        ]
+        for patcher in self.patchers:
+            patcher.start()
+        manager.ensure_dirs()
+        self._saved_active_node = manager.active_openvpn_node_id
+
+    def tearDown(self) -> None:
+        manager.active_openvpn_node_id = self._saved_active_node
+        for patcher in reversed(self.patchers):
+            patcher.stop()
+        self.temp_dir.cleanup()
+
+    def test_save_open_requires_username_and_password(self) -> None:
+        with self.assertRaises(ValueError):
+            manager.save_channel_auth(0, True, "", "secret")
+        with self.assertRaises(ValueError):
+            manager.save_channel_auth(0, True, "user1", "")
+
+    def test_verify_roundtrip_and_closed_rejects_external(self) -> None:
+        manager.save_channel_auth(0, True, "user1", "S3cret!pass")
+        self.assertTrue(manager.verify_channel_auth(0, "user1", "S3cret!pass"))
+        self.assertFalse(manager.verify_channel_auth(0, "user1", "wrong"))
+        self.assertFalse(manager.verify_channel_auth(0, "other", "S3cret!pass"))
+        # 未开放公网的通道，外地一律拒绝（回环由 proxy_server 短路）。
+        self.assertFalse(manager.verify_channel_auth(5, "anyone", "anything"))
+
+        # 关闭公网后不校验任何凭据，外地来源被拒。
+        manager.save_channel_auth(0, False, "user1", "")
+        self.assertFalse(manager.verify_channel_auth(0, "anyone", "anything"))
+
+    def test_provider_integration_with_proxy_server(self) -> None:
+        port = manager.LOCAL_PROXY_PORT
+        manager.save_channel_auth(0, True, "proxyuser", "proxy-pass-123")
+        proxy_server.set_proxy_auth_provider(manager._proxy_auth_provider)
+        try:
+            self.assertTrue(proxy_server.proxy_auth_enabled(port))
+            self.assertTrue(proxy_server.check_credentials("proxyuser", "proxy-pass-123", "203.0.113.9", port))
+            self.assertFalse(proxy_server.check_credentials("proxyuser", "nope", "203.0.113.9", port))
+            manager.save_channel_auth(0, False, "proxyuser", "")
+            # 未开放公网：仍标记需要鉴权，外地来源被兜底拒绝。
+            self.assertTrue(proxy_server.proxy_auth_enabled(port))
+            self.assertFalse(proxy_server.check_credentials(None, None, "203.0.113.9", port))
+        finally:
+            proxy_server.set_proxy_auth_provider(None)
+
+    def test_loopback_source_bypasses_proxy_auth(self) -> None:
+        port = manager.LOCAL_PROXY_PORT
+        manager.save_channel_auth(0, True, "proxyuser", "proxy-pass-123")
+        proxy_server.set_proxy_auth_provider(manager._proxy_auth_provider)
+        try:
+            self.assertTrue(proxy_server.proxy_auth_enabled(port))
+            # 回环地址免账号密码直连。
+            self.assertTrue(proxy_server.check_credentials(None, None, "127.0.0.1", port))
+            self.assertTrue(proxy_server.check_credentials(None, None, "::1", port))
+            self.assertTrue(proxy_server.proxy_auth_required("127.0.0.1", port) is False)
+            self.assertTrue(proxy_server.proxy_auth_required("::1", port) is False)
+            # 外地 IP 仍需校验凭据。
+            self.assertFalse(proxy_server.check_credentials(None, None, "203.0.113.9", port))
+            self.assertTrue(proxy_server.proxy_auth_required("203.0.113.9", port))
+            self.assertTrue(proxy_server.check_credentials("proxyuser", "proxy-pass-123", "203.0.113.9", port))
+        finally:
+            proxy_server.set_proxy_auth_provider(None)
+
+    def test_channel_index_looks_up_by_local_port(self) -> None:
+        ch = manager.ProxyChannel(1, manager.LOCAL_PROXY_PORT + 1)
+        manager.proxy_channels[1] = ch
+        try:
+            self.assertEqual(manager._channel_index_for_port(manager.LOCAL_PROXY_PORT + 1), 1)
+            self.assertEqual(manager._channel_index_for_port(manager.LOCAL_PROXY_PORT), 0)
+            self.assertEqual(manager._channel_index_for_port(59999), -1)
+        finally:
+            manager.proxy_channels.clear()
+
+    def test_bind_host_follows_channel_external(self) -> None:
+        manager.save_channel_auth(0, False, "", "")
+        self.assertEqual(manager.channel_bind_host(0), manager.LOCAL_PROXY_HOST)
+        manager.save_channel_auth(0, True, "user1", "S3cret!pass")
+        self.assertEqual(manager.channel_bind_host(0), "0.0.0.0")
+
+    def test_closed_channel_rejects_external_but_allows_loopback(self) -> None:
+        port = manager.LOCAL_PROXY_PORT
+        # 未开放公网的通道：外地被拒，回环仍免密。
+        proxy_server.set_proxy_auth_provider(manager._proxy_auth_provider)
+        try:
+            self.assertTrue(proxy_server.proxy_auth_required("203.0.113.9", port))
+            self.assertFalse(proxy_server.check_credentials(None, None, "203.0.113.9", port))
+            self.assertTrue(proxy_server.check_credentials(None, None, "127.0.0.1", port))
+        finally:
+            proxy_server.set_proxy_auth_provider(None)
+
+    def test_get_only_endpoints_live_in_do_get(self) -> None:
+        get_src = inspect.getsource(manager.Handler.do_GET)
+        post_src = inspect.getsource(manager.Handler.do_POST)
+        self.assertIn('effective_path == "/api/blacklist"', get_src)
+        self.assertIn('effective_path == "/api/channel_auth"', get_src)
+        self.assertNotIn('effective_path == "/api/blacklist"', post_src)
+        self.assertNotIn('effective_path == "/api/channel_auth"', post_src)
+
+    def test_channel_auth_modal_markup(self) -> None:
+        html = manager.INDEX_HTML
+        self.assertIn('id="channel_auth_modal"', html)
+        self.assertIn("randomChannelAuthCredentials", html)
+        self.assertIn("toggleChannelAuthPasswordVisibility", html)
+        self.assertIn('id="na_pw_toggle"', html)
+        self.assertIn("./api/channel_auth_save", html)
+        # 旧的全局公网总开关已下放到通道级；高位外网端口已移除。
+        self.assertNotIn('id="net_proxy_external"', html)
+        self.assertNotIn("external_port", html)
+        # 接入地址主机取面板访问地址（公网 IP/域名）。
+        self.assertIn("channelAuthHost", html)
+        self.assertIn("formatUrlHost(window.location.hostname", html)
+        # 旧的节点详情凭据入口与节点级端点已移除。
+        self.assertNotIn('id="detail_auth"', html)
+        self.assertNotIn("./api/node_auth", html)
 
 
 if __name__ == "__main__":

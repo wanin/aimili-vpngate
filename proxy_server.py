@@ -11,6 +11,7 @@ import socket
 import threading
 import urllib.parse
 import time
+from typing import Any
 
 from snapshot_utils import valid_remote_host
 
@@ -83,9 +84,41 @@ def get_proxy_credentials() -> tuple[str | None, str | None]:
         raise ValueError("Configure both LOCAL_PROXY_USER and LOCAL_PROXY_PASS")
     return user, password
 
-def proxy_auth_enabled() -> bool:
+
+# 面板配置的代理鉴权：由主程序注册一个回调，返回
+# {"enabled": bool, "username": str, "verify": callable(username, password) -> bool}。
+# 未注册时回落到环境变量 LOCAL_PROXY_USER / LOCAL_PROXY_PASS（兼容旧部署）。
+_auth_provider = None
+
+
+def set_proxy_auth_provider(fn) -> None:
+    global _auth_provider
+    _auth_provider = fn
+
+
+def _provider_auth(port: Any = None):
+    if _auth_provider is None:
+        return None
+    try:
+        return _auth_provider(port)
+    except Exception:
+        return None
+
+
+def proxy_auth_enabled(port: Any = None) -> bool:
+    prov = _provider_auth(port)
+    if prov is not None:
+        return bool(prov.get("enabled"))
     user, password = get_proxy_credentials()
     return user is not None and password is not None
+
+
+def proxy_auth_required(source_ip: str | None = None, port: Any = None) -> bool:
+    if not proxy_auth_enabled(port):
+        return False
+    if source_ip is not None and _is_loopback_address(source_ip):
+        return False
+    return True
 
 def parse_http_basic_auth(lines: list[str]) -> tuple[str | None, str | None]:
     for line in lines:
@@ -105,7 +138,32 @@ def parse_http_basic_auth(lines: list[str]) -> tuple[str | None, str | None]:
         return username, password
     return None, None
 
-def check_credentials(username: str | None, password: str | None) -> bool:
+def _is_loopback_address(addr: str | None) -> bool:
+    if not addr:
+        return False
+    try:
+        return ipaddress.ip_address(addr).is_loopback
+    except ValueError:
+        return addr in ("127.0.0.1", "::1", "localhost")
+
+
+def check_credentials(username: str | None, password: str | None, source_ip: str | None = None, port: Any = None) -> bool:
+    if source_ip is not None and _is_loopback_address(source_ip):
+        return True
+    prov = _provider_auth(port)
+    if prov is not None:
+        if not prov.get("enabled"):
+            return True
+        if username is None or password is None:
+            return False
+        verify = prov.get("verify")
+        if callable(verify):
+            try:
+                return bool(verify(username, password))
+            except Exception:
+                return False
+        expected_user = prov.get("username") or ""
+        return secrets.compare_digest(username.encode(), expected_user.encode())
     expected_user, expected_pass = get_proxy_credentials()
     if expected_user is None or expected_pass is None:
         return True
@@ -262,12 +320,12 @@ def relay(left: socket.socket, right: socket.socket, activity: dict[str, float] 
                     activity["last_traffic"] = time.time()
                 target.sendall(data)
 
-def socks5_client(client: socket.socket, first_byte: bytes, dev: str = "tun0", activity: dict[str, float] | None = None) -> None:
+def socks5_client(client: socket.socket, first_byte: bytes, dev: str = "tun0", activity: dict[str, float] | None = None, source_ip: str | None = None, port: Any = None) -> None:
     upstream = None
     try:
         methods_count = recv_exact(client, 1)[0]
         methods = recv_exact(client, methods_count)
-        if proxy_auth_enabled():
+        if proxy_auth_required(source_ip, port):
             if 2 not in methods:
                 client.sendall(b"\x05\xff")
                 return
@@ -278,7 +336,7 @@ def socks5_client(client: socket.socket, first_byte: bytes, dev: str = "tun0", a
                 return
             username = recv_exact(client, recv_exact(client, 1)[0]).decode("utf-8", errors="replace")
             password = recv_exact(client, recv_exact(client, 1)[0]).decode("utf-8", errors="replace")
-            if not check_credentials(username, password):
+            if not check_credentials(username, password, source_ip, port):
                 client.sendall(b"\x01\x01")
                 return
             client.sendall(b"\x01\x00")
@@ -330,7 +388,7 @@ HTTP_TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z", re.ASCII)
 _HTTP_BAD_REQUEST = b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
 
 
-def http_client(client: socket.socket, first_byte: bytes, dev: str = "tun0", activity: dict[str, float] | None = None) -> None:
+def http_client(client: socket.socket, first_byte: bytes, dev: str = "tun0", activity: dict[str, float] | None = None, source_ip: str | None = None, port: Any = None) -> None:
     upstream = None
     try:
         raw = read_http_header(client, first_byte)
@@ -350,7 +408,7 @@ def http_client(client: socket.socket, first_byte: bytes, dev: str = "tun0", act
                 raise ValueError("Invalid HTTP header")
             headers.setdefault(key.lower(), []).append(value.strip(" \t"))
 
-        if proxy_auth_enabled() and not check_credentials(*parse_http_basic_auth(lines[1:])):
+        if proxy_auth_required(source_ip, port) and not check_credentials(*parse_http_basic_auth(lines[1:]), source_ip, port):
             client.sendall(
                 b"HTTP/1.1 407 Proxy Authentication Required\r\n"
                 b'Proxy-Authenticate: Basic realm="AimiliVPN Proxy"\r\n'
@@ -429,14 +487,15 @@ def http_client(client: socket.socket, first_byte: bytes, dev: str = "tun0", act
         if upstream:
             upstream.close()
 
-def proxy_client(client: socket.socket, address: tuple[str, int], dev: str = "tun0", activity: dict[str, float] | None = None) -> None:
+def proxy_client(client: socket.socket, address: tuple[str, int], dev: str = "tun0", activity: dict[str, float] | None = None, port: Any = None) -> None:
     try:
         client.settimeout(30)
         first = recv_exact(client, 1)
+        source_ip = address[0] if address else None
         if first == b"\x05":
-            socks5_client(client, first, dev, activity)
+            socks5_client(client, first, dev, activity, source_ip, port)
         else:
-            http_client(client, first, dev, activity)
+            http_client(client, first, dev, activity, source_ip, port)
     except Exception as e:
         err_msg = str(e)
         if "[错误代码" in err_msg:
@@ -515,12 +574,13 @@ def start_proxy_server(
                 client_address: tuple[str, int] = address,
                 device: str = dev,
                 channel_activity: dict[str, float] | None = activity,
+                listen_port: Any = port,
             ) -> None:
                 try:
                     if channel_activity is not None:
                         channel_activity["last_conn"] = time.time()
                         channel_activity["connected"] = channel_activity.get("connected", 0) + 1
-                    proxy_client(client_socket, client_address, device, channel_activity)
+                    proxy_client(client_socket, client_address, device, channel_activity, listen_port)
                 finally:
                     if channel_activity is not None:
                         channel_activity["connected"] = max(0, channel_activity.get("connected", 1) - 1)

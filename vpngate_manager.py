@@ -184,8 +184,20 @@ def normalize_channel_profiles(raw: Any, count: int | None = None) -> dict[str, 
             "routing_ip_type": ip_type,
             "node_tag": _clean_channel_text(value.get("node_tag"), 24),
             "prefer": prefer,
+            "rotate_interval_minutes": normalize_rotate_minutes(value.get("rotate_interval_minutes")),
         }
     return profiles
+
+
+def normalize_rotate_minutes(value: Any) -> int:
+    """通道轮换间隔（分钟）：0 关闭；否则收敛到 5 ~ 1440。非法值按 0 处理。"""
+    try:
+        n = int(round(float(value)))
+    except (TypeError, ValueError):
+        return 0
+    if n <= 0:
+        return 0
+    return min(ROTATE_MAX_MINUTES, max(ROTATE_MIN_MINUTES, n))
 
 
 def get_channel_profile(index: int, ui_cfg: dict[str, Any]) -> dict[str, str]:
@@ -194,13 +206,14 @@ def get_channel_profile(index: int, ui_cfg: dict[str, Any]) -> dict[str, str]:
         return {"alias": "", "force_country": "", "routing_ip_type": "", "node_tag": "", "prefer": ""}
     profile = profiles.get(str(index)) or {}
     if not isinstance(profile, dict):
-        return {"alias": "", "force_country": "", "routing_ip_type": "", "node_tag": "", "prefer": ""}
+        return {"alias": "", "force_country": "", "routing_ip_type": "", "node_tag": "", "prefer": "", "rotate_interval_minutes": 0}
     return {
         "alias": _clean_channel_text(profile.get("alias"), 20),
         "force_country": str(profile.get("force_country") or "").strip().upper(),
         "routing_ip_type": str(profile.get("routing_ip_type") or "").strip(),
         "node_tag": _clean_channel_text(profile.get("node_tag"), 24),
         "prefer": str(profile.get("prefer") or "").strip(),
+        "rotate_interval_minutes": normalize_rotate_minutes(profile.get("rotate_interval_minutes")),
     }
 
 
@@ -284,10 +297,15 @@ LOCAL_PROXY_HOST = os.environ.get("LOCAL_PROXY_HOST", "127.0.0.1")
 LOCAL_PROXY_PORT = env_int("LOCAL_PROXY_PORT", 7928, 1, 65535)
 # Additional proxy endpoints (channels) each own one tunnel: 7928 / tun0,
 # 7929 / tun1 ... The base port and this cap bound how many can exist.
-MAX_PROXY_CHANNELS = 10
+MAX_PROXY_CHANNELS = 20
 CHANNEL_HEALTH_INTERVAL_SECONDS = 90
 CHANNEL_RETRY_SECONDS = 20
 CHANNEL_NODE_COOLDOWN_SECONDS = 300
+# 通道级定时轮换出口：0 关闭；有效值 5 ~ 1440 分钟。
+ROTATE_MIN_MINUTES = 5
+ROTATE_MAX_MINUTES = 1440
+# 轮换时若最近有过流量，视为活跃连接，跳过本轮。
+ROTATE_BUSY_TRAFFIC_SECONDS = 30
 # 进程存活但长时间无流量、且出口探测失败，判定为僵死隧道并重启该通道。
 CHANNEL_STUCK_NO_TRAFFIC_SECONDS = 180
 UI_HOST = os.environ.get("UI_HOST", "0.0.0.0")
@@ -590,6 +608,7 @@ def load_ui_config() -> dict[str, Any]:
             "fav_fail_fallback": False,
             "discovery_countries": [],
             "channel_profiles": {},
+            "channel_proxy_auth": {},
         }
         updated = False
         if auth_file.exists():
@@ -664,7 +683,11 @@ def load_ui_config() -> dict[str, Any]:
         if normalized_profiles != config.get("channel_profiles"):
             config["channel_profiles"] = normalized_profiles
             updated = True
-            
+
+        config.pop("external_ports", None)
+        # 旧版本的全局公网总开关已下放到通道级，此处丢弃，不再迁移。
+        config.pop("proxy_external_enabled", None)
+
         if not auth_file.exists() or updated:
             try:
                 DATA_DIR.mkdir(exist_ok=True, parents=True)
@@ -837,6 +860,7 @@ def get_state() -> dict[str, Any]:
     state["proxy_channels"] = build_proxy_channels_state(
         state, state["proxy_channel_count"], state["disabled_channel_indexes"]
     )
+    state["blacklist"] = load_blacklist()
 
     return state
 
@@ -1177,7 +1201,8 @@ def load_blacklist() -> dict[str, dict[str, Any]]:
             changed = True
             continue
         until = float(entry.get("until", 0) or 0)
-        if until and until > now:
+        # until == 0 表示手动永久拉黑，不过期；其余按到期时间剔除。
+        if until == 0 or until > now:
             cleaned[str(key)] = entry
         else:
             changed = True
@@ -1185,7 +1210,7 @@ def load_blacklist() -> dict[str, dict[str, Any]]:
         write_json(BLACKLIST_FILE, cleaned)
     return cleaned
 
-def mark_blacklisted(node: dict[str, Any], message: str) -> None:
+def mark_blacklisted(node: dict[str, Any], message: str, manual: bool = False) -> None:
     node_id = str(node.get("id") or "").strip()
     if not node_id:
         return
@@ -1196,10 +1221,42 @@ def mark_blacklisted(node: dict[str, Any], message: str) -> None:
         "ip": node.get("ip") or node.get("remote_host") or "",
         "country": node.get("country", ""),
         "reason": message,
+        "manual": bool(manual),
         "marked_at": now,
-        "until": now + INVALID_BACKOFF_SECONDS,
+        # 手动拉黑永久有效（until=0）；自动失败拉黑按退避时长过期。
+        "until": 0 if manual else now + INVALID_BACKOFF_SECONDS,
     }
     write_json(BLACKLIST_FILE, blacklist)
+
+def unblacklist_node(node_id: str) -> None:
+    node_id = str(node_id or "").strip()
+    if not node_id:
+        return
+    blacklist = load_blacklist()
+    if node_id in blacklist:
+        del blacklist[node_id]
+        write_json(BLACKLIST_FILE, blacklist)
+
+def clear_blacklist() -> None:
+    write_json(BLACKLIST_FILE, {})
+
+def blacklist_entries() -> list[dict[str, Any]]:
+    now = time.time()
+    entries: list[dict[str, Any]] = []
+    for entry in load_blacklist().values():
+        until = float(entry.get("until", 0) or 0)
+        entries.append({
+            "id": entry.get("id", ""),
+            "ip": entry.get("ip", ""),
+            "country": entry.get("country", ""),
+            "reason": entry.get("reason", ""),
+            "manual": bool(entry.get("manual", False)),
+            "marked_at": entry.get("marked_at", 0),
+            "until": until,
+            "expired": until != 0 and until <= now,
+        })
+    entries.sort(key=lambda item: item.get("marked_at", 0), reverse=True)
+    return entries
 
 def row_to_node(row: dict[str, str], config_text: str) -> dict[str, Any]:
     ip = row.get("IP", "")
@@ -1323,8 +1380,10 @@ def rows_to_candidates(
             log_to_json("WARNING", "Main", f"跳过损坏或不安全的节点配置记录: {row_exc}")
             continue
         entry = blacklist.get(node["id"])
-        if entry and float(entry.get("until", 0) or 0) > time.time():
-            continue
+        if entry:
+            until = float(entry.get("until", 0) or 0)
+            if until == 0 or until > time.time():
+                continue
         candidates.append(node)
         seen_ips.add(ip)
     return candidates
@@ -2028,7 +2087,7 @@ def active_openvpn_running() -> bool:
 
 # ---------------------------------------------------------------------------
 # 多代理通道（每条通道 = 一个本地代理端口 + 独立的 OpenVPN 隧道/出口节点）
-# 通道 0 复用主连接（tun0 / 基础端口），通道 1..N-1 使用 tun1..tun9，
+# 通道 0 复用主连接（tun0 / 基础端口），通道 1..N-1 使用 tun1..tun19，
 # 端口从基础端口往后顺延，互不共享出口 IP。
 # ---------------------------------------------------------------------------
 channel_state_lock = threading.Lock()
@@ -2097,6 +2156,16 @@ def channel_proxy_url(index: int) -> str:
     return f"http://{host}:{LOCAL_PROXY_PORT + index}"
 
 
+def channel_bind_host(index: int) -> str:
+    """通道监听绑定地址：开放公网则绑 0.0.0.0，否则只绑本机回环。"""
+    try:
+        if get_channel_auth_config(index)["external"]:
+            return "0.0.0.0"
+    except Exception:
+        pass
+    return LOCAL_PROXY_HOST
+
+
 def build_proxy_channels_state(
     current_state: dict[str, Any],
     count: int,
@@ -2112,6 +2181,8 @@ def build_proxy_channels_state(
         primary_status = "error"
     else:
         primary_status = "idle"
+    primary_profile = get_channel_profile(0, load_ui_config())
+    ui_cfg = load_ui_config()
     primary = {
         "index": 0,
         "dev": "tun0",
@@ -2125,14 +2196,13 @@ def build_proxy_channels_state(
         "latency_ms": parse_int(current_state.get("proxy_latency_ms")),
         "primary": True,
         "disabled": False,
-        "alias": get_channel_profile(0, load_ui_config())["alias"],
+        "alias": primary_profile["alias"],
         "last_healthy_at": 0.0,
         "consecutive_failures": 0,
         "worker_alive": False,
         "listener_alive": False,
     }
     channels = [primary]
-    ui_cfg = load_ui_config()
     with channel_state_lock:
         for index in range(1, count):
             channel = proxy_channels.get(index)
@@ -2166,6 +2236,11 @@ def build_proxy_channels_state(
                     snapshot["status"] = "disabled"
                     snapshot["error"] = snapshot.get("error") or "已手动断开"
                 channels.append(snapshot)
+    for ch in channels:
+        try:
+            ch["external"] = get_channel_auth_config(ch["index"])["external"]
+        except Exception:
+            ch["external"] = False
     return channels
 
 
@@ -2270,11 +2345,12 @@ def open_proxy_channel_tunnel(channel: ProxyChannel, node: dict[str, Any]) -> No
     if not setup_policy_routing(channel.dev, channel.route_table, channel.route_priority):
         raise RuntimeError(f"策略路由配置失败（{channel.dev}）")
     channel.listener_stop_event = threading.Event()
-    channel.listener = proxy_server.open_proxy_listener(LOCAL_PROXY_HOST, channel.port)
+    bind_host = channel_bind_host(channel.index)
+    channel.listener = proxy_server.open_proxy_listener(bind_host, channel.port)
     channel_activity = proxy_server.register_channel_activity(channel.port)
     channel.listener_thread = threading.Thread(
         target=proxy_server.start_proxy_server,
-        args=(LOCAL_PROXY_HOST, channel.port, channel.listener, channel.dev, channel.listener_stop_event, channel_activity),
+        args=(bind_host, channel.port, channel.listener, channel.dev, channel.listener_stop_event, channel_activity),
         name=f"proxy-channel-{channel.index}",
         daemon=True,
     )
@@ -2410,6 +2486,23 @@ def proxy_channel_worker(channel: ProxyChannel) -> None:
                     channel.last_healthy_at = 0.0
                     channel.set_status("error", "本地代理监听线程已终止，正在重建通道", node_id=node_id)
                     break
+                # 定时轮换出口：到点且通道空闲时主动换节点；有活跃连接则跳过本轮。
+                rotate_minutes = int(get_channel_profile(channel.index, ui_cfg).get("rotate_interval_minutes") or 0)
+                if rotate_minutes > 0 and channel.connected_since > 0:
+                    elapsed = time.time() - channel.connected_since
+                    if elapsed >= rotate_minutes * 60:
+                        activity = proxy_server.channel_activity(channel.port)
+                        recent_traffic = (activity.get("last_traffic") or 0) > 0 and (
+                            time.time() - float(activity.get("last_traffic")) < ROTATE_BUSY_TRAFFIC_SECONDS
+                        )
+                        if int(activity.get("connected", 0)) > 0 or recent_traffic:
+                            log_to_json("INFO", "Proxy", f"通道 {channel.index} 到达轮换时间但有活跃连接，跳过本轮")
+                        else:
+                            log_to_json("INFO", "Proxy", f"通道 {channel.index} 定时轮换出口（已在线 {int(elapsed // 60)} 分钟）")
+                            channel.failed_node_id = node_id
+                            channel.failed_at = time.time()
+                            channel.set_status("connecting", "定时轮换出口", node_id="", pending_node_id="")
+                            break
                 if time.time() - last_health >= CHANNEL_HEALTH_INTERVAL_SECONDS:
                     last_health = time.time()
                     activity = proxy_server.channel_activity(channel.port)
@@ -2565,6 +2658,7 @@ def save_channel_profile(
     routing_ip_type: Any,
     node_tag: Any,
     prefer: Any,
+    rotate_interval: Any = 0,
 ) -> dict[str, Any]:
     count, ui_cfg = _require_channel_index(index)
     ip_type = str(routing_ip_type or "").strip()
@@ -2573,12 +2667,14 @@ def save_channel_profile(
     prefer_value = str(prefer or "").strip()
     if prefer_value not in _CHANNEL_PROFILE_PREFERS:
         prefer_value = ""
+    rotate_value = normalize_rotate_minutes(rotate_interval)
     profile = {
         "alias": _clean_channel_text(alias, 20),
         "force_country": normalize_routing_country(force_country),
         "routing_ip_type": "" if ip_type == "all" else ip_type,
         "node_tag": _clean_channel_text(node_tag, 24),
         "prefer": prefer_value,
+        "rotate_interval_minutes": rotate_value,
     }
     profiles = normalize_channel_profiles(ui_cfg.get("channel_profiles"), count)
     if not any(profile.values()):
@@ -2599,6 +2695,131 @@ def save_channel_profile(
         enforce_active_node_allowed_by_routing(eff, "主通道策略已更新")
     log_to_json("INFO", "Proxy", f"通道 {index} 策略已更新：{profile}")
     return {"index": index, "profile": profiles.get(str(index), {})}
+
+
+def _channel_auth_table(ui_cfg: dict[str, Any]) -> dict[str, Any]:
+    raw = ui_cfg.get("channel_proxy_auth")
+    return raw if isinstance(raw, dict) else {}
+
+
+def _normalize_channel_index(value: Any) -> int | None:
+    try:
+        index = int(value)
+    except (TypeError, ValueError):
+        return None
+    if 0 <= index < MAX_PROXY_CHANNELS:
+        return index
+    return None
+
+
+def get_channel_auth_config(index: Any) -> dict[str, Any]:
+    idx = _normalize_channel_index(index)
+    ui_cfg = load_ui_config()
+    entry = _channel_auth_table(ui_cfg).get(str(idx)) if idx is not None else None
+    if not isinstance(entry, dict):
+        entry = {}
+    # 兼容旧字段 enabled：旧版本把“鉴权启用”记在 enabled，新版本统一为 external（公网开放）。
+    external = bool(entry.get("external", entry.get("enabled", False)))
+    plain = str(entry.get("password") or "")
+    return {
+        "external": external,
+        "username": str(entry.get("username") or ""),
+        "password_hash": str(entry.get("password_hash") or ""),
+        "password": plain,
+        "password_set": bool(entry.get("password_hash")),
+    }
+
+
+def verify_channel_auth(index: Any, username: str, password: str) -> bool:
+    auth = get_channel_auth_config(index)
+    if not auth["external"]:
+        # 未开放公网：外地来源一律拒绝；回环由 proxy_server 短路免密。
+        return False
+    if not auth["username"] or not auth["password_hash"]:
+        return False
+    if not secrets.compare_digest(str(username).encode("utf-8"), auth["username"].encode("utf-8")):
+        return False
+    return auth_store.verify_hash(auth["password_hash"], str(password or ""))
+
+
+def save_channel_auth(index: Any, external: Any, username: Any, password: Any) -> dict[str, Any]:
+    idx = _normalize_channel_index(index)
+    if idx is None:
+        raise ValueError("缺少有效通道序号")
+    external_flag = bool(external)
+    uname = _clean_channel_text(username, 32)
+    pwd = str(password or "")
+    ui_cfg = load_ui_config()
+    table = _channel_auth_table(ui_cfg)
+    existing = table.get(str(idx))
+    if not isinstance(existing, dict):
+        existing = {}
+    existing_hash = str(existing.get("password_hash") or "")
+    existing_plain = str(existing.get("password") or "")
+    if external_flag:
+        if not uname:
+            raise ValueError("开放公网接入时账号不能为空")
+        if not pwd and not existing_hash:
+            raise ValueError("开放公网接入时必须设置口令")
+        new_plain = pwd if pwd else existing_plain
+        new_hash = auth_store.hash_password(pwd) if pwd else existing_hash
+        table[str(idx)] = {
+            "external": True,
+            "username": uname,
+            "password_hash": new_hash,
+            "password": new_plain,
+        }
+    else:
+        table.pop(str(idx), None)
+    ui_cfg["channel_proxy_auth"] = table
+    with lock:
+        DATA_DIR.mkdir(exist_ok=True, parents=True)
+        write_json(DATA_DIR / "ui_auth.json", ui_cfg)
+    log_to_json("INFO", "Proxy", f"通道 #{idx + 1} 公网接入已{'开放（需账号口令）' if external_flag else '关闭（仅本机回环）'}")
+    return {
+        "channel": idx,
+        "external": external_flag,
+        "username": uname,
+        "password_set": external_flag and bool(new_hash),
+    }
+
+
+def _channel_index_for_port(port: Any) -> int:
+    """按监听端口反查所属通道序号；未知端口返回 -1。入口端口归通道，与当前出口节点无关。"""
+    if port is None:
+        return -1
+    try:
+        port_int = int(port)
+    except (TypeError, ValueError):
+        return -1
+    if port_int == LOCAL_PROXY_PORT:
+        return 0
+    with channel_state_lock:
+        for ch in proxy_channels.values():
+            if ch.port == port_int:
+                return ch.index
+    if LOCAL_PROXY_PORT < port_int < LOCAL_PROXY_PORT + MAX_PROXY_CHANNELS:
+        return port_int - LOCAL_PROXY_PORT
+    return -1
+
+
+def _proxy_auth_provider(port: Any = None) -> dict[str, Any]:
+    index = _channel_index_for_port(port)
+    if index < 0:
+        return {"enabled": False, "username": "", "verify": lambda _u, _p: True}
+    auth = get_channel_auth_config(index)
+    if auth["external"]:
+        return {
+            "enabled": True,
+            "username": auth["username"],
+            "verify": lambda u, p: verify_channel_auth(index, u, p),
+        }
+    # 未开放公网：拒绝外地来源；回环由 proxy_server 短路免密。
+    return {"enabled": True, "username": "", "verify": lambda _u, _p: False}
+
+
+def register_proxy_auth_provider() -> None:
+    proxy_server.set_proxy_auth_provider(_proxy_auth_provider)
 
 
 def probe_all_proxy_channels() -> list[dict[str, Any]]:
@@ -3952,7 +4173,7 @@ INDEX_HTML = r"""<!doctype html>
     .connection-note { grid-column: 1/-1; margin: 0; color: #b0bfd2; font-size: 13px; overflow-wrap: anywhere; }
     .proxy-channel-list { grid-column: 1/-1; display: grid; gap: 8px; }
     /* 列宽用 minmax 让每列都能收缩；状态列不折行，超出省略，避免 860px 一带被逐字竖排 */
-    .proxy-channel-list .channel-row { display: grid; grid-template-columns: minmax(118px, 148px) minmax(0, 190px) minmax(0, 178px) minmax(96px, 1fr) auto; align-items: center; gap: 8px 14px; padding: 8px 10px; border: 1px solid #253043; border-radius: 8px; background: #101828; }
+    .proxy-channel-list .channel-row { display: grid; grid-template-columns: minmax(118px, 148px) minmax(0, 250px) minmax(0, 178px) minmax(96px, 1fr) auto; align-items: center; gap: 8px 14px; padding: 8px 10px; border: 1px solid #253043; border-radius: 8px; background: #101828; }
     .proxy-channel-list .channel-name { font-size: 13px; color: #a7b3c6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .channel-alias-tag { display: inline-block; margin-left: 6px; font-size: 11px; color: #c7d2fe; background: rgba(99,102,241,0.14); border-radius: 5px; padding: 1px 7px; }
     .proxy-channel-list .channel-row .connection-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -3967,7 +4188,7 @@ INDEX_HTML = r"""<!doctype html>
     @media (max-width: 1080px) {
       .proxy-channel-list .channel-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
       .proxy-channel-list .channel-name { flex: 1 1 100%; white-space: normal; overflow: visible; }
-      .proxy-channel-list .channel-row .connection-value { flex: 0 1 auto; }
+      .proxy-channel-list .channel-row .connection-value { flex: 1 1 100%; min-width: 0; white-space: normal; overflow: visible; text-overflow: clip; }
       .proxy-channel-list .channel-exit { flex: 0 0 auto; }
       .proxy-channel-list .channel-status { flex: 1 1 auto; margin-left: auto; text-align: right; white-space: normal; overflow: visible; }
       .proxy-channel-list .channel-actions { margin-left: 0; justify-self: auto; }
@@ -4694,6 +4915,7 @@ INDEX_HTML = r"""<!doctype html>
         <button type="button" onclick="openScopeModal()">订阅范围</button>
         <button type="button" onclick="openGatewayModal()">网关自检</button>
         <button type="button" onclick="openLogsModal()">运行日志</button>
+        <button type="button" onclick="openBlacklistModal()">节点黑名单</button>
         <button type="button" onclick="openCredentialsModal()">登录安全</button>
         <button type="button" onclick="showModal('about_modal');refreshUpdateStatus()">版本更新</button>
         <button type="button" onclick="logoutAdmin()">退出登录</button>
@@ -4744,6 +4966,7 @@ INDEX_HTML = r"""<!doctype html>
       </select>
       <select id="ip_type_filter" aria-label="IP 类型"><option value="">全部 IP 类型</option><option value="residential">住宅 IP</option><option value="hosting">机房 IP</option></select>
       <label class="filter-check"><input id="favorites_only" type="checkbox">只看收藏</label>
+      <label class="filter-check"><input id="blacklist_only" type="checkbox">只看拉黑</label>
       <button id="clear_filters" type="button" class="quiet" hidden>清除筛选</button>
     </div>
     <p class="latency-hint"><span class="latency-source">实测</span> 为本机探测值，<span class="latency-source">公示</span> 为 VPNGate 官方值；不可用、检测中的节点显示「—」。</p>
@@ -4763,7 +4986,7 @@ INDEX_HTML = r"""<!doctype html>
     <div class="modal-content" tabindex="-1">
       <div class="dialog-head"><h3 id="node_modal_title">节点详情</h3><button type="button" class="dialog-close" aria-label="关闭" onclick="hideModal('node_modal')"><svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" /></svg></button></div>
       <dl id="node_detail" class="detail-list"></dl>
-      <div class="dialog-actions"><button id="detail_favorite" type="button">收藏</button><button id="detail_test" type="button">复测节点</button></div>
+      <div class="dialog-actions"><button id="detail_favorite" type="button">收藏</button><button id="detail_blacklist" type="button">拉黑节点</button><button id="detail_test" type="button">复测节点</button></div>
     </div>
   </div>
   <div id="scope_modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="scope_title" aria-hidden="true">
@@ -4902,6 +5125,11 @@ INDEX_HTML = r"""<!doctype html>
             <option value="speed">优先速度</option>
           </select>
         </div>
+        <div class="form-group" style="margin-bottom: 8px;">
+          <label class="form-label" for="policy_rotate">定时轮换出口（分钟）</label>
+          <input id="policy_rotate" class="input-field" type="number" min="0" max="1440" step="5" placeholder="0 = 关闭；5 ~ 1440" autocomplete="off">
+          <div class="form-hint" style="margin-top: 6px; font-size: 12px; color: var(--text-secondary);">到点且通道空闲时自动换一个出口；有活跃连接则跳过本轮。填 0 关闭轮换。</div>
+        </div>
         <div class="dialog-actions" style="display: flex; gap: 12px; justify-content: flex-end; margin-top: 22px;">
           <button type="button" class="btn-secondary" onclick="hideModal('channel_policy_modal')">取消</button>
           <button type="submit" id="policy_submit_btn" class="btn-primary" style="height: 40px; padding: 0 20px; font-weight: 600; border-radius: 8px;">保存策略</button>
@@ -4931,9 +5159,9 @@ INDEX_HTML = r"""<!doctype html>
         </div>
 
         <div class="form-group" style="margin-bottom: 16px;">
-          <label class="form-label" for="net_proxy_channel_count">代理状态条数（1-10）</label>
-          <input type="number" id="net_proxy_channel_count" class="input-field" required min="1" max="10" step="1" placeholder="1">
-          <p style="margin: 6px 0 0; font-size: 12px; color: var(--text-secondary); line-height: 1.5;">每条状态对应一个独立代理端口和一条独立 VPN 隧道，端口从上面的基础端口顺延。例如基础端口 7928、3 条 = 7928 / 7929 / 7930，各自出口 IP 不同。修改后服务会自动重启生效。</p>
+          <label class="form-label" for="net_proxy_channel_count">代理状态条数（1-20）</label>
+          <input type="number" id="net_proxy_channel_count" class="input-field" required min="1" max="20" step="1" placeholder="1">
+          <p id="proxy_count_hint" style="margin: 6px 0 0; font-size: 12px; color: var(--text-secondary); line-height: 1.5;">每条状态对应一个独立代理端口和一条独立 VPN 隧道，端口从上面的基础端口顺延。例如基础端口 7928、3 条 = 7928 / 7929 / 7930，各自出口 IP 不同。修改后服务会自动重启生效。</p>
         </div>
 
         <div style="border-top: 1px dashed rgba(255,255,255,0.08); padding-top: 16px; margin-bottom: 16px;">
@@ -5108,10 +5336,90 @@ INDEX_HTML = r"""<!doctype html>
       </div>
     </div>
   </div>
+
+  <!-- Blacklist Modal (节点黑名单管理) -->
+  <div id="blacklist_modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="blacklist_modal_title" aria-hidden="true">
+    <div class="modal-content" tabindex="-1" style="max-width: 720px; width: 95%;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px;">
+        <h3 id="blacklist_modal_title" style="margin: 0; font-size: 18px; font-weight: 700; color: var(--text-primary); display: flex; align-items: center; gap: 8px;">
+          <svg xmlns="http://www.w3.org/2000/svg" style="width:20px; height:20px; color: var(--primary);" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v4m0 4h.01M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z" /></svg>
+          节点黑名单
+        </h3>
+        <button type="button" aria-label="关闭黑名单" onclick="closeBlacklistModal()" class="dialog-close">
+          <svg xmlns="http://www.w3.org/2000/svg" style="width:18px; height:18px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" /></svg>
+        </button>
+      </div>
+      <p style="margin: 0 0 14px; font-size: 12px; color: var(--text-secondary);">被拉黑的节点不会被自动选路。手动拉黑长期有效；因连通性失败自动拉黑的节点，到期后会自动恢复候选。</p>
+      <div id="blacklist_list" style="display: flex; flex-direction: column; gap: 10px; max-height: 420px; overflow-y: auto;"></div>
+      <div class="dialog-foot" style="margin-top: 16px; display: flex; justify-content: space-between; align-items: center; gap: 12px;">
+        <button id="blacklist_clear" type="button" class="btn-secondary" style="height: 38px; padding: 0 16px; font-size: 13px; border: 1px solid var(--border-color); background: transparent; color: #f87171; cursor: pointer;">清空黑名单</button>
+        <button type="button" class="btn-secondary" style="height: 38px; padding: 0 18px; font-size: 13px; font-weight: 600; border-radius: 8px; border: 1px solid var(--border-color); background: transparent; color: var(--text-secondary); cursor: pointer;" onclick="closeBlacklistModal()">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Node Auth Modal (节点出口 Basic Auth 鉴权) -->
+  <div id="channel_auth_modal" class="modal" role="dialog" aria-modal="true" aria-labelledby="channel_auth_modal_title" aria-hidden="true">
+    <div class="modal-content" tabindex="-1" style="max-width: 520px;">
+      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px;">
+        <h3 id="channel_auth_modal_title" style="margin: 0; font-size: 18px; font-weight: 700; color: var(--text-primary); display: flex; align-items: center; gap: 8px;">
+          <svg xmlns="http://www.w3.org/2000/svg" style="width:20px; height:20px; color: var(--primary);" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" /></svg>
+          SOCKS5 访问凭据
+          <span id="na_subtitle" style="font-size: 12px; font-weight: 500; color: var(--text-secondary);"></span>
+        </h3>
+        <button type="button" aria-label="关闭访问凭据" onclick="hideModal('channel_auth_modal')" class="dialog-close">
+          <svg xmlns="http://www.w3.org/2000/svg" style="width:18px; height:18px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" /></svg>
+        </button>
+      </div>
+
+      <div id="na_error" role="alert" style="color: var(--danger); font-size: 13px; margin-bottom: 14px; padding: 8px 12px; background: rgba(244,63,94,0.1); border: 1px solid rgba(244,63,94,0.2); border-radius: 6px; display: none;"></div>
+
+      <form id="channel_auth_form" onsubmit="saveChannelAuth(event)">
+        <div class="form-group" style="margin-bottom: 14px; display: flex; align-items: flex-start; gap: 10px;">
+          <input type="checkbox" id="na_allow" style="width: 18px; height: 18px; margin-top: 2px; accent-color: var(--primary);">
+          <div>
+            <label class="form-label" for="na_allow" style="margin: 0; font-size: 14px; color: var(--text-primary);">允许公网其他设备通过 SOCKS5 接入（需账号口令）</label>
+            <div class="form-hint" style="margin-top: 4px; font-size: 12px; color: var(--text-secondary);">不勾选时仅服务器本机（127.0.0.1 / ::1）可访问，外地 IP 直接拒绝；勾选后对外监听 0.0.0.0，外地必须使用下面的账号口令。凭据绑定本通道，后台切换或更换出口节点不影响入口地址与账号口令。</div>
+          </div>
+        </div>
+
+        <div class="form-group" style="margin-bottom: 14px;">
+          <input type="text" id="na_url" class="input-field" readonly autocomplete="off" style="flex: 1; font-family: 'JetBrains Mono', Consolas, monospace; font-size: 13px;">
+        </div>
+
+        <div style="display: flex; gap: 12px; margin-bottom: 14px;">
+          <div class="form-group" style="flex: 1; margin-bottom: 0;">
+            <label class="form-label" for="na_username">用户名</label>
+            <input type="text" id="na_username" class="input-field" placeholder="外部接入账号" autocomplete="off" style="flex: 1;">
+          </div>
+          <div class="form-group" style="flex: 1; margin-bottom: 0;">
+            <label class="form-label" for="na_password">口令</label>
+            <div style="display: flex; gap: 8px;">
+              <input type="password" id="na_password" class="input-field" placeholder="外部接入口令" autocomplete="new-password" style="flex: 1;">
+              <button type="button" id="na_pw_toggle" class="btn-secondary" style="height: 40px; padding: 0 14px; font-size: 13px; white-space: nowrap;" onclick="toggleChannelAuthPasswordVisibility()">显示</button>
+            </div>
+          </div>
+        </div>
+
+        <div style="margin-bottom: 14px;">
+          <button type="button" class="btn-secondary" style="height: 40px; padding: 0 16px; font-size: 13px;" onclick="randomChannelAuthCredentials()">随机生成账号和口令</button>
+        </div>
+
+        <div id="channel_auth_hint" class="form-hint" style="margin-top: 6px; font-size: 12px; color: var(--text-secondary);">勾选「允许公网接入」后，接入地址 = 公网主机 + 本通道端口（7928 起顺延，与本机访问同一端口），端口按通道固定、重启不变；需在云安全组放行该通道端口。未勾选时仅本机回环可访问。SOCKS5 无需域名证书，连接本身不加密；凭据按通道保存，出口故障时阻断，不回落服务器直出。</div>
+
+        <div style="display: flex; gap: 12px; justify-content: flex-end; margin-top: 22px;">
+          <button type="button" class="btn-secondary" onclick="copyChannelAuthUrl()" style="height: 40px; padding: 0 16px; font-weight: 600; border-radius: 8px; border: 1px solid var(--border-color); background: rgba(255,255,255,0.05); color: var(--text-primary); cursor: pointer;">复制地址</button>
+          <button type="button" onclick="hideModal('channel_auth_modal')" style="height: 40px; padding: 0 16px; font-weight: 600; border-radius: 8px; border: 1px solid var(--border-color); background: transparent; color: var(--text-secondary); cursor: pointer;">取消</button>
+          <button type="submit" id="na_submit_btn" class="btn-primary" style="height: 40px; padding: 0 20px; font-weight: 600; border-radius: 8px;">保存</button>
+        </div>
+      </form>
+    </div>
+  </div>
 </main>
 <script>
 let nodes=[], state={}, testingNodeIds = new Set();
 const favoriteRequestIds = new Set();
+const blacklistRequestIds = new Set();
 let disconnectInFlight = false;
 let currentPage = 1;
 const pageSize = 50;
@@ -5624,8 +5932,19 @@ function getFilteredNodes() {
     if ($("favorites_only").checked && !favoriteIds.includes(n.id)) {
       return false;
     }
+    if ($("blacklist_only").checked && !isBlacklisted(n.id)) {
+      return false;
+    }
     return true;
   });
+}
+
+function blacklistMap() {
+  return (state && state.blacklist) || {};
+}
+
+function isBlacklisted(id) {
+  return Object.prototype.hasOwnProperty.call(blacklistMap(), id);
 }
 
 function nodeAddress(node) {
@@ -5728,7 +6047,8 @@ function renderProxyChannels() {
 
     const url = document.createElement("code");
     url.className = "connection-value address";
-    url.textContent = ch.url || `http://127.0.0.1:${ch.port}`;
+    const scopeLabel = ch.external ? "公网" : "本机";
+    url.textContent = `${ch.url || `http://127.0.0.1:${ch.port}`}（${scopeLabel}）`;
 
     const exit = document.createElement("span");
     exit.className = "channel-exit";
@@ -5789,6 +6109,13 @@ function renderProxyChannels() {
     policyBtn.setAttribute("aria-label", `设置代理通道 #${ch.index + 1} 策略`);
     policyBtn.addEventListener("click", () => openChannelPolicy(ch.index));
 
+    const authBtn = document.createElement("button");
+    authBtn.type = "button";
+    authBtn.className = "channel-btn quiet";
+    authBtn.textContent = "凭据";
+    authBtn.setAttribute("aria-label", `查看代理通道 #${ch.index + 1} 接入凭据`);
+    authBtn.addEventListener("click", () => openChannelAuthModal(ch.index));
+
     const toggleBtn = document.createElement("button");
     toggleBtn.type = "button";
     toggleBtn.className = "channel-btn quiet";
@@ -5806,6 +6133,7 @@ function renderProxyChannels() {
 
     actions.append(switchBtn);
     if (policyBtn) actions.append(policyBtn);
+    actions.append(authBtn);
     actions.append(toggleBtn);
     row.append(name, url, exit, status, actions);
     box.appendChild(row);
@@ -5887,6 +6215,7 @@ function applyPolicyProfileToForm(index) {
   setPolicyIpType(profile.routing_ip_type || "");
   $("policy_tag").value = profile.node_tag || "";
   $("policy_prefer").value = profile.prefer || "latency";
+  $("policy_rotate").value = profile.rotate_interval_minutes || 0;
   refreshPolicyHint(profile);
 }
 
@@ -5935,6 +6264,7 @@ async function saveChannelProfile(e) {
         routing_ip_type: policyIpType,
         node_tag: $("policy_tag").value,
         prefer: $("policy_prefer").value,
+        rotate_interval_minutes: $("policy_rotate").value,
       })
     }, 15000);
     const data = await readJsonResponse(res, "保存通道策略失败");
@@ -6362,7 +6692,8 @@ function renderRows(page, emptyMessage) {
 function renderList() {
   const shown = getFilteredNodes();
   const filterCount = Number(listCountries.size > 0) + Number($("status_filter").value !== "all")
-    + Number(Boolean($("ip_type_filter").value)) + Number($("favorites_only").checked);
+    + Number(Boolean($("ip_type_filter").value)) + Number($("favorites_only").checked)
+    + Number($("blacklist_only").checked);
   setText($("filters_btn"), filterCount ? `筛选 (${filterCount})` : "筛选");
   $("filters_btn").classList.toggle("has-filters", Boolean(filterCount));
   $("clear_filters").hidden = !filterCount;
@@ -6395,6 +6726,7 @@ $("rows").addEventListener("click", event => {
 function renderNodeDetail() {
   const n = nodes.find(node => node.id === detailNodeId);
   const favorite = (state.favorite_node_ids || []).includes(detailNodeId);
+  const blacklisted = isBlacklisted(detailNodeId);
   const busy = testingNodeIds.has(detailNodeId) || n?.probe_status === "testing";
   const detailUsage = channelNodeUsageMap().get(detailNodeId) || [];
   const detailState = n && n.active ? "已连接（主连接）"
@@ -6422,10 +6754,14 @@ function renderNodeDetail() {
   $("detail_favorite").disabled = !n || favoriteRequestIds.has(detailNodeId);
   $("detail_favorite").setAttribute("aria-pressed", String(favorite));
   setText($("detail_favorite"), favorite ? "取消收藏" : "收藏节点");
+  $("detail_blacklist").disabled = !n || blacklistRequestIds.has(detailNodeId);
+  $("detail_blacklist").setAttribute("aria-pressed", String(blacklisted));
+  setText($("detail_blacklist"), blacklisted ? "解除拉黑" : "拉黑节点");
   $("detail_test").disabled = !n || busy || n.active || state.maintenance_running || state.is_connecting;
   setText($("detail_test"), busy ? "检测中…" : "复测节点");
 }
 $("detail_favorite").onclick = event => toggleFavorite(detailNodeId, event);
+$("detail_blacklist").onclick = event => toggleBlacklist(detailNodeId, event);
 $("detail_test").onclick = () => testNode(detailNodeId);
 
 // ---- 版本检查与面板内升级 ----
@@ -6623,6 +6959,295 @@ async function toggleFavorite(id, event) {
   }
 }
 
+// ---- 节点黑名单 ----
+let blacklistCache = [];
+let blacklistRequestInFlight = false;
+
+async function toggleBlacklist(id, event) {
+  if (event) event.stopPropagation();
+  if (blacklistRequestIds.has(id)) return;
+  blacklistRequestIds.add(id);
+  render();
+  try {
+    const response = await fetchWithTimeout("./api/blacklist_toggle", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id })
+    }, 20000);
+    const result = await readJsonResponse(response, "拉黑操作失败");
+    if (result.ok) {
+      state.blacklist = result.blacklist || {};
+      blacklistCache = Array.isArray(result.entries) ? result.entries : [];
+      render();
+      if ($("blacklist_modal").style.display === "flex") renderBlacklist();
+    }
+  } catch (e) {
+    console.error("拉黑操作失败", e);
+    alert("拉黑操作失败: " + (e.message || "未知错误"));
+  } finally {
+    blacklistRequestIds.delete(id);
+    render();
+  }
+}
+
+function openBlacklistModal() {
+  showModal("blacklist_modal");
+  loadBlacklist();
+}
+
+function closeBlacklistModal() {
+  hideModal("blacklist_modal");
+}
+
+function _randomAuthString(chars, len) {
+  const arr = new Uint32Array(len);
+  if (window.crypto && crypto.getRandomValues) {
+    crypto.getRandomValues(arr);
+  } else {
+    for (let i = 0; i < len; i++) arr[i] = Math.floor(Math.random() * 4294967296);
+  }
+  let out = "";
+  for (let i = 0; i < len; i++) out += chars[arr[i] % chars.length];
+  return out;
+}
+
+let channelAuthIndex = -1;
+// 会话内兜底缓存；明文凭据已由后端保存并回显，刷新后仍可查看。
+const channelAuthMemory = {};
+
+function channelAuthChannel() {
+  return (state.proxy_channels || []).find(c => c.index === channelAuthIndex) || null;
+}
+
+function channelAuthHost() {
+  if ($("na_allow").checked) {
+    return formatUrlHost(window.location.hostname || "127.0.0.1");
+  }
+  return "127.0.0.1";
+}
+
+function channelAuthUrl() {
+  const ch = channelAuthChannel();
+  const open = $("na_allow").checked;
+  const user = $("na_username").value.trim();
+  const pass = $("na_password").value;
+  const cred = (open && (user || pass)) ? `${encodeURIComponent(user)}:${encodeURIComponent(pass)}@` : "";
+  const port = ch ? ch.port : "____";
+  return `socks5://${cred}${channelAuthHost()}:${port}`;
+}
+
+function refreshChannelAuthUrl() {
+  $("na_url").value = channelAuthUrl();
+}
+
+function randomChannelAuthCredentials() {
+  $("na_username").value = "u" + _randomAuthString("abcdefghijklmnopqrstuvwxyz0123456789", 9);
+  $("na_password").value = _randomAuthString(
+    "abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789", 16
+  );
+  refreshChannelAuthUrl();
+}
+
+function toggleChannelAuthPasswordVisibility() {
+  const input = $("na_password");
+  const btn = $("na_pw_toggle");
+  const show = input.type === "password";
+  input.type = show ? "text" : "password";
+  btn.textContent = show ? "隐藏" : "显示";
+}
+
+function resetChannelAuthPasswordVisibility() {
+  const input = $("na_password");
+  const btn = $("na_pw_toggle");
+  if (input) input.type = "text";
+  if (btn) btn.textContent = "隐藏";
+}
+
+function channelAuthTitle() {
+  const ch = channelAuthChannel();
+  const label = channelAuthIndex === 0 ? "代理通道 #1（主）" : `代理通道 #${channelAuthIndex + 1}`;
+  return ch && ch.alias ? `${label} · ${ch.alias}` : label;
+}
+
+async function openChannelAuthModal(index) {
+  channelAuthIndex = Number(index) || 0;
+  $("na_error").style.display = "none";
+  $("na_password").value = "";
+  resetChannelAuthPasswordVisibility();
+  $("na_subtitle").textContent = channelAuthTitle();
+  $("na_allow").checked = false;
+  $("na_username").value = "";
+  $("na_username").oninput = refreshChannelAuthUrl;
+  $("na_password").oninput = refreshChannelAuthUrl;
+  $("na_allow").onchange = refreshChannelAuthUrl;
+  showModal("channel_auth_modal", "#na_username");
+  refreshChannelAuthUrl();
+  try {
+    const res = await fetchPanel(`./api/channel_auth?channel=${encodeURIComponent(channelAuthIndex)}`, { cache: "no-store" }, 15000);
+    const j = await readJsonResponse(res, "加载访问凭据失败");
+    if (j && j.ok) {
+      $("na_allow").checked = !!j.external;
+      $("na_username").value = j.username || "";
+      $("na_password").value = j.password || "";
+      const mem = channelAuthMemory[channelAuthIndex];
+      if (mem) {
+        if (mem.username) $("na_username").value = mem.username;
+        if (mem.password) $("na_password").value = mem.password;
+      }
+    }
+  } catch (err) {
+    const mem = channelAuthMemory[channelAuthIndex];
+    if (mem) {
+      if (mem.username) $("na_username").value = mem.username;
+      if (mem.password) $("na_password").value = mem.password;
+    }
+  }
+  if ($("na_allow").checked && !$("na_username").value.trim()) {
+    randomChannelAuthCredentials();
+  }
+  const authHint = $("channel_auth_hint");
+  if (authHint) {
+    const base = (state && state.proxy_port) || 7928;
+    authHint.textContent = `勾选「允许公网接入」后，接入地址 = 公网主机 + 本通道端口（${base} 起顺延，与本机访问同一端口），端口按通道固定、重启不变；需在云安全组放行该通道端口。未勾选时仅本机回环（127.0.0.1）可访问，外地直接拒绝。SOCKS5 无需域名证书，连接本身不加密；凭据按通道保存，出口故障时阻断，不回落服务器直出。`;
+  }
+  refreshChannelAuthUrl();
+}
+
+async function saveChannelAuth(e) {
+  e.preventDefault();
+  const errorDiv = $("na_error");
+  errorDiv.style.display = "none";
+  const btn = $("na_submit_btn");
+  const open = $("na_allow").checked;
+  const memUser = $("na_username").value.trim();
+  const memPass = $("na_password").value;
+  if (open && (!memUser || !memPass)) {
+    errorDiv.textContent = "开放公网接入时必须填写账号和口令";
+    errorDiv.style.display = "block";
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = "保存中...";
+  try {
+    const res = await fetchWithTimeout("./api/channel_auth_save", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        channel: channelAuthIndex,
+        external: open,
+        username: memUser,
+        password: memPass
+      })
+    }, 15000);
+    const data = await readJsonResponse(res, "保存访问凭据失败");
+    if (res.ok && data.ok) {
+      if (open && memUser) {
+        channelAuthMemory[channelAuthIndex] = { username: memUser, password: memPass };
+      } else {
+        delete channelAuthMemory[channelAuthIndex];
+      }
+      hideModal("channel_auth_modal");
+      load();
+    } else {
+      errorDiv.textContent = data.error || "保存失败，请检查输入";
+      errorDiv.style.display = "block";
+    }
+  } catch (err) {
+    errorDiv.textContent = "连接服务器失败，请稍后重试";
+    errorDiv.style.display = "block";
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "保存";
+  }
+}
+
+async function copyChannelAuthUrl() {
+  const url = $("na_url").value;
+  if (!url || url.includes(":____")) return;
+  try {
+    await navigator.clipboard.writeText(url);
+  } catch (err) {
+    const ta = document.createElement("textarea");
+    ta.value = url;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    document.body.removeChild(ta);
+  }
+}
+
+async function loadBlacklist() {
+  if (blacklistRequestInFlight) return;
+  blacklistRequestInFlight = true;
+  try {
+    const res = await fetchPanel("./api/blacklist", { cache: "no-store" }, 20000);
+    if (!res.ok) throw new Error(`黑名单请求失败（HTTP ${res.status}）`);
+    const data = await res.json();
+    blacklistCache = Array.isArray(data.entries) ? data.entries : [];
+    renderBlacklist();
+  } catch (e) {
+    console.error("加载黑名单失败", e);
+  } finally {
+    blacklistRequestInFlight = false;
+  }
+}
+
+function formatBlacklistTime(ts) {
+  const stamp = Number(ts) || 0;
+  return stamp ? new Date(stamp * 1000).toLocaleString() : "—";
+}
+
+function renderBlacklist() {
+  const container = $("blacklist_list");
+  if (!container) return;
+  if (!blacklistCache.length) {
+    container.innerHTML = `<div style="color: var(--text-secondary); text-align: center; padding: 40px 0;">暂无被拉黑的节点。</div>`;
+    $("blacklist_clear").disabled = true;
+    return;
+  }
+  $("blacklist_clear").disabled = false;
+  container.innerHTML = blacklistCache.map(item => {
+    const country = translateCountry(item.country, "") || "—";
+    const address = item.ip || item.id;
+    const kindTag = item.manual
+      ? `<span style="color:#f87171; border:1px solid rgba(248,113,113,0.35); border-radius:6px; padding:1px 7px; font-size:11px;">手动</span>`
+      : `<span style="color:#fbbf24; border:1px solid rgba(251,191,36,0.35); border-radius:6px; padding:1px 7px; font-size:11px;">自动</span>`;
+    return `<div style="display:flex; align-items:center; gap:12px; background:rgba(255,255,255,0.02); border:1px solid var(--border-color); border-radius:10px; padding:12px 14px;">
+      <div style="flex:1; min-width:0;">
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+          <span style="font-weight:600; color:var(--text-primary); font-size:13px;">${esc(country)}</span>
+          <span style="color:var(--text-secondary); font-size:13px;">${esc(address)}</span>
+          ${kindTag}
+        </div>
+        <div style="margin-top:4px; font-size:12px; color:var(--text-secondary);">${esc(item.reason || "")} · 拉黑于 ${formatBlacklistTime(item.marked_at)}</div>
+      </div>
+      <button type="button" class="btn-secondary" style="height:32px; padding:0 12px; font-size:12px; border:1px solid var(--border-color); background:transparent; color:var(--text-secondary); cursor:pointer;" onclick="unblacklistEntry('${esc(item.id)}')">解除</button>
+    </div>`;
+  }).join("");
+}
+
+async function unblacklistEntry(id) {
+  await toggleBlacklist(id);
+}
+
+$("blacklist_clear").onclick = async () => {
+  if (!blacklistCache.length) return;
+  if (!confirm("确定清空全部黑名单吗？被自动拉黑的节点也会一并恢复候选。")) return;
+  try {
+    const response = await fetchWithTimeout("./api/blacklist_clear", { method: "POST" }, 20000);
+    const result = await readJsonResponse(response, "清空黑名单失败");
+    if (result.ok) {
+      state.blacklist = {};
+      blacklistCache = Array.isArray(result.entries) ? result.entries : [];
+      render();
+      renderBlacklist();
+    }
+  } catch (e) {
+    console.error("清空黑名单失败", e);
+    alert("清空黑名单失败: " + (e.message || "未知错误"));
+  }
+};
+
 let snapshotRevision = "";
 let nodesRequestPromise = null;
 
@@ -6758,7 +7383,7 @@ document.addEventListener("keydown", event => {
     if (wasOpen) $("country_filter_button").focus();
   }
 });
-for (const id of ["ip_type_filter", "status_filter", "favorites_only"]) {
+for (const id of ["ip_type_filter", "status_filter", "favorites_only", "blacklist_only"]) {
   $(id).onchange = () => { currentPage = 1; renderList(); };
 }
 $("filters_btn").onclick = () => {
@@ -6771,6 +7396,7 @@ $("clear_filters").onclick = () => {
   $("ip_type_filter").value = "";
   $("status_filter").value = "all";
   $("favorites_only").checked = false;
+  $("blacklist_only").checked = false;
   clearCountryFilter();
   $("filters_btn").focus();
 };
@@ -7187,6 +7813,18 @@ async function saveCredentials(e) {
   }
 }
 
+function refreshPortHints() {
+  const base = parseInt($("net_proxy_port").value, 10) || 7928;
+  const count = Math.max(1, parseInt($("net_proxy_channel_count").value, 10) || 1);
+  const seq = [];
+  for (let i = 0; i < Math.min(count, 3); i++) seq.push(base + i);
+  const countHint = $("proxy_count_hint");
+  if (countHint) {
+    const example = count > 3 ? seq.join(" / ") + " …" : seq.join(" / ");
+    countHint.textContent = `每条状态对应一个独立代理端口和一条独立 VPN 隧道，端口从上面的基础端口顺延。例如基础端口 ${base}、${count} 条 = ${example}，各自出口 IP 不同。修改后服务会自动重启生效。`;
+  }
+}
+
 function openNetworkModal() {
   $("network_error").style.display = "none";
   $("network_success").style.display = "none";
@@ -7199,11 +7837,15 @@ function openNetworkModal() {
     $("net_proxy_channel_count").value = state.proxy_channel_count || 1;
     const mode = state.routing_mode || "auto";
     const ipType = state.routing_ip_type || "all";
-    
+
     selectOptionCard('routing_mode', mode);
     selectOptionCard('routing_ip_type', ipType);
   }
-  
+
+  $("net_proxy_port").oninput = refreshPortHints;
+  $("net_proxy_channel_count").oninput = refreshPortHints;
+  refreshPortHints();
+
   populateRoutingCountries();
   showModal("network_modal", "#net_proxy_port");
 }
@@ -7233,8 +7875,8 @@ async function saveNetwork(e) {
     return;
   }
 
-  if (isNaN(channelCount) || channelCount < 1 || channelCount > 10) {
-    errorDivEl.textContent = "代理状态条数必须在 1 至 10 之间";
+  if (isNaN(channelCount) || channelCount < 1 || channelCount > 20) {
+    errorDivEl.textContent = "代理状态条数必须在 1 至 20 之间";
     errorDivEl.style.display = "block";
     return;
   }
@@ -7280,7 +7922,7 @@ async function saveNetwork(e) {
     const data = await readJsonResponse(res, "保存代理设置失败");
     if (res.ok && data.ok) {
       if (data.restart_needed) {
-        successDiv.textContent = "保存成功！代理出站端口已变更，页面将在 4 秒内自动刷新...";
+        successDiv.textContent = "保存成功！配置已更新，页面将在 4 秒内自动刷新...";
         successDiv.style.display = "block";
         
         const inputs = $("network_form").querySelectorAll("input, button");
@@ -8237,6 +8879,28 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as e:
                     print(f"[API Logs] Error reading log file: {e}", flush=True)
             self.send_json({"logs": entries})
+        elif effective_path == "/api/blacklist":
+            try:
+                self.send_json({"ok": True, "entries": blacklist_entries()})
+            except Exception as exc:
+                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+        elif effective_path == "/api/channel_auth":
+            try:
+                query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                channel_index = (query.get("channel") or [""])[0]
+                auth = get_channel_auth_config(channel_index)
+                self.send_json({
+                    "ok": True,
+                    "channel": _normalize_channel_index(channel_index),
+                    "external": auth["external"],
+                    "username": auth["username"],
+                    "password": auth["password"],
+                    "password_set": auth["password_set"],
+                })
+            except ValueError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            except Exception as exc:
+                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
         else:
             self.send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
@@ -8646,6 +9310,59 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
             return
 
+        elif effective_path == "/api/blacklist_toggle":
+            try:
+                payload = self.read_json_body()
+                node_id = str(payload.get("id") or "").strip()
+                if not node_id:
+                    self.send_json({"ok": False, "error": "节点 ID 不能为空"}, HTTPStatus.BAD_REQUEST)
+                    return
+                blacklist = load_blacklist()
+                if node_id in blacklist:
+                    unblacklist_node(node_id)
+                    action = "unblocked"
+                else:
+                    node_meta = next((n for n in read_nodes() if str(n.get("id")) == node_id), {})
+                    mark_blacklisted(node_meta or {"id": node_id}, "手动拉黑", manual=True)
+                    action = "blocked"
+                self.send_json({
+                    "ok": True,
+                    "action": action,
+                    "entries": blacklist_entries(),
+                    "blacklist": load_blacklist(),
+                })
+            except Exception as exc:
+                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            return
+
+        elif effective_path == "/api/blacklist_clear":
+            try:
+                clear_blacklist()
+                self.send_json({"ok": True, "entries": []})
+            except Exception as exc:
+                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            return
+
+        elif effective_path == "/api/channel_auth_save":
+            try:
+                payload = self.read_json_body()
+                channel_value = payload.get("channel")
+                old = get_channel_auth_config(channel_value)
+                result = save_channel_auth(
+                    channel_value, payload.get("external"),
+                    payload.get("username"), payload.get("password")
+                )
+                # 公网开放状态切换会改变监听绑定地址，需要重启 listener 生效。
+                restart_needed = bool(old["external"]) != bool(result["external"])
+                if restart_needed:
+                    schedule_service_restart()
+                self.send_json({"ok": True, "restart_needed": restart_needed, **result})
+            except (TypeError, ValueError) as exc:
+                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.CONFLICT)
+            except Exception as exc:
+                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            return
+
         if effective_path == "/api/check":
             try:
                 self.send_json({"ok": True, "message": maintain_valid_nodes(force=True)})
@@ -8781,6 +9498,7 @@ class Handler(BaseHTTPRequestHandler):
                     payload.get("routing_ip_type"),
                     payload.get("node_tag"),
                     payload.get("prefer"),
+                    payload.get("rotate_interval_minutes"),
                 )
                 self.send_json({"ok": True, "channel": result, "message": "通道策略已保存，将在下一次选路时生效"})
             except ValueError as exc:
@@ -8892,8 +9610,10 @@ def main() -> None:
     if restored:
         log_to_json("INFO", "Web", f"已恢复 {restored} 个登录会话")
     proxy_server.get_proxy_credentials()
+    register_proxy_auth_provider()
+    proxy_bind = channel_bind_host(0)
     proxy_listener, LOCAL_PROXY_PORT = panel_access.bind_available(
-        proxy_server.open_proxy_listener, LOCAL_PROXY_HOST, LOCAL_PROXY_PORT, exclude=(UI_PORT,)
+        proxy_server.open_proxy_listener, proxy_bind, LOCAL_PROXY_PORT, exclude=(UI_PORT,)
     )
     try:
         server, UI_PORT = panel_access.bind_available(
@@ -8935,7 +9655,7 @@ def main() -> None:
             "blacklisted_nodes": 0,
         },
     )
-    threading.Thread(target=proxy_server.start_proxy_server, args=(LOCAL_PROXY_HOST, LOCAL_PROXY_PORT, proxy_listener), daemon=True).start()
+    threading.Thread(target=proxy_server.start_proxy_server, args=(proxy_bind, LOCAL_PROXY_PORT, proxy_listener), daemon=True).start()
     channel_count = normalize_channel_count(cfg.get("proxy_channel_count"))
     if UI_PORT and LOCAL_PROXY_PORT <= UI_PORT < LOCAL_PROXY_PORT + channel_count:
         channel_count = max(1, UI_PORT - LOCAL_PROXY_PORT)

@@ -38,7 +38,7 @@
 AimiliVPN 使用 Python 标准库管理 VPNGate 节点，提供节点获取与检测、连接切换、Web 管理后台，以及共用一个端口的 HTTP、HTTPS 网站代理和 SOCKS5 代理服务。
 
 > [!NOTE]
-> **本仓库 `wanin/aimili-vpngate` 是基于上游 `OpenMili/aimili-vpngate` 的多通道改造版（V2.3.0）**：支持 1-20 条独立代理通道，每条通道各自端口与出口 IP，可单独切换节点、断开重连；面板「版本更新」可检查更新并一键升级（自动下载、校验、备份、重启），节点延迟明确区分「实测 / 公示」两种口径。改造细节见 [`docs/CHANGES-multi-channel.md`](docs/CHANGES-multi-channel.md)。
+> **本仓库 `wanin/aimili-vpngate` 是基于上游 `OpenMili/aimili-vpngate` 的多通道改造版（V2.3.1）**：支持 1-20 条独立代理通道，每条通道各自端口与出口 IP，可单独切换节点、断开重连；面板「版本更新」可检查更新并一键升级（自动下载、校验、备份、重启），节点延迟明确区分「实测 / 公示」两种口径。改造细节见 [`docs/CHANGES-multi-channel.md`](docs/CHANGES-multi-channel.md)。
 
 | 项目 | 默认值或支持范围 |
 | --- | --- |
@@ -141,6 +141,21 @@ docker run -d \
   -v aimilivpn-data:/data \
   ghcr.io/wanin/aimili-vpngate:2.1
 ```
+
+</details>
+
+<details>
+<summary><strong>为 Web 后台启用 HTTPS（可选）</strong></summary>
+
+默认后台走 HTTP。若后台需要直接暴露公网，推荐前置 Nginx / Caddy / Cloudflare 终止 TLS；也可启用内置 TLS：把证书与私钥 PEM 放到容器内可读路径，通过环境变量指定后重启。
+
+```bash
+-e UI_TLS_CERT=/data/cert/fullchain.pem \
+-e UI_TLS_KEY=/data/cert/privkey.pem \
+-v /your/cert:/data/cert:ro
+```
+
+两个路径同时提供且文件可读才会启用 HTTPS；启用后会话 Cookie 自动带 `Secure` 并返回 HSTS。任一缺失时保持 HTTP，行为与原先一致。代理通道入口（HTTP/SOCKS5）本身不加密，公网开放时仍建议经 TLS 隧道或前置反代使用。
 
 </details>
 

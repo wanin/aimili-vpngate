@@ -24,16 +24,30 @@ def parse_positive_int(value: str | None, default: int) -> int:
 MAX_PROXY_CONNECTIONS = parse_positive_int(os.environ.get("LOCAL_PROXY_MAX_CONNECTIONS"), 256)
 proxy_connection_sem = threading.BoundedSemaphore(MAX_PROXY_CONNECTIONS)
 
-# 通道存活活动记录（仅用于僵死判定，不统计流量大小）：key = 本地代理端口。
+# 通道存活活动与流量统计记录：key = 本地代理端口。
+# connected 当前在线连接数；total_conn 累计连接次数；rx_bytes 客户端→上游（上行）；
+# tx_bytes 上游→客户端（下行）；started_at 通道记录创建时间（用于运行时长）。
 _activity_by_port: dict[int, dict[str, float]] = {}
 _activity_lock = threading.Lock()
+
+
+def _fresh_activity() -> dict[str, float]:
+    return {
+        "last_conn": 0.0,
+        "last_traffic": 0.0,
+        "connected": 0,
+        "total_conn": 0,
+        "rx_bytes": 0,
+        "tx_bytes": 0,
+        "started_at": time.time(),
+    }
 
 
 def register_channel_activity(port: int) -> dict[str, float]:
     with _activity_lock:
         rec = _activity_by_port.get(port)
         if rec is None:
-            rec = {"last_conn": 0.0, "last_traffic": 0.0, "connected": 0}
+            rec = _fresh_activity()
             _activity_by_port[port] = rec
         return rec
 
@@ -42,8 +56,17 @@ def channel_activity(port: int) -> dict[str, float]:
     with _activity_lock:
         rec = _activity_by_port.get(port)
         if rec is None:
-            return {"last_conn": 0.0, "last_traffic": 0.0, "connected": 0}
+            return _fresh_activity()
         return dict(rec)
+
+
+def reset_channel_traffic(port: int) -> None:
+    with _activity_lock:
+        rec = _activity_by_port.get(port)
+        if rec is not None:
+            rec["rx_bytes"] = 0
+            rec["tx_bytes"] = 0
+            rec["total_conn"] = 0
 
 def recv_exact(sock: socket.socket, size: int) -> bytes:
     data = b""
@@ -318,6 +341,10 @@ def relay(left: socket.socket, right: socket.socket, activity: dict[str, float] 
             else:
                 if activity is not None:
                     activity["last_traffic"] = time.time()
+                    if source is left:
+                        activity["rx_bytes"] = activity.get("rx_bytes", 0) + len(data)
+                    else:
+                        activity["tx_bytes"] = activity.get("tx_bytes", 0) + len(data)
                 target.sendall(data)
 
 def socks5_client(client: socket.socket, first_byte: bytes, dev: str = "tun0", activity: dict[str, float] | None = None, source_ip: str | None = None, port: Any = None) -> None:
@@ -469,11 +496,13 @@ def http_client(client: socket.socket, first_byte: bytes, dev: str = "tun0", act
             upstream.sendall(chunk)
             if activity is not None:
                 activity["last_traffic"] = time.time()
+                activity["rx_bytes"] = activity.get("rx_bytes", 0) + len(chunk)
             remaining -= len(chunk)
         while chunk := upstream.recv(65536):
             client.sendall(chunk)
             if activity is not None:
                 activity["last_traffic"] = time.time()
+                activity["tx_bytes"] = activity.get("tx_bytes", 0) + len(chunk)
     except ValueError:
         client.sendall(_HTTP_BAD_REQUEST)
     except OSError as exc:
@@ -580,6 +609,7 @@ def start_proxy_server(
                     if channel_activity is not None:
                         channel_activity["last_conn"] = time.time()
                         channel_activity["connected"] = channel_activity.get("connected", 0) + 1
+                        channel_activity["total_conn"] = channel_activity.get("total_conn", 0) + 1
                     proxy_client(client_socket, client_address, device, channel_activity, listen_port)
                 finally:
                     if channel_activity is not None:

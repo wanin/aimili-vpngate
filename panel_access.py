@@ -6,14 +6,19 @@ import errno
 import http.client
 import ipaddress
 import json
-from itertools import chain
 import os
+import ssl
+from itertools import chain
 from pathlib import Path
 import re
 import socket
 import time
 import urllib.error
 import urllib.request
+
+
+def _ui_tls_enabled() -> bool:
+    return bool(os.environ.get("UI_TLS_CERT", "").strip() and os.environ.get("UI_TLS_KEY", "").strip())
 
 
 def bind_available(factory, host, preferred, exclude=()):
@@ -41,7 +46,12 @@ def login_page_ready(config):
     path = config["secret_path"]
     if not path:
         return False
-    conn = http.client.HTTPConnection(local_host(config["host"]), int(config["port"]), timeout=2)
+    host = local_host(config["host"])
+    port = int(config["port"])
+    if _ui_tls_enabled():
+        conn = http.client.HTTPSConnection(host, port, timeout=2, context=ssl._create_unverified_context())
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=2)
     try:
         conn.request("GET", f"/{path}/")
         response = conn.getresponse()
@@ -101,7 +111,8 @@ def print_access(data_dir, cfg):
     except FileNotFoundError:
         bootstrap = {}
     password = bootstrap.get("password") if bootstrap.get("username") == cfg["username"] else None
-    print(f"登录地址  http://{address}:{cfg['port']}/{cfg['secret_path']}/")
+    scheme = "https" if _ui_tls_enabled() else "http"
+    print(f"登录地址  {scheme}://{address}:{cfg['port']}/{cfg['secret_path']}/")
     print(f"管理账号  {cfg['username']}")
     print(f"管理密码  {password or '沿用已有密码'}")
     print(f"本机代理  127.0.0.1:{cfg['proxy_port']}")

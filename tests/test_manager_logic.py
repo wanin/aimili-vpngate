@@ -2040,6 +2040,15 @@ class UiRegressionTests(unittest.TestCase):
         self.assertIn("grid-template-areas: \"node node action\" \"state latency action\";", html)
         self.assertIn("@media (max-width: 560px)", html)
 
+    def test_uses_https_recognizes_server_tls(self) -> None:
+        class _FakeServer:
+            tls_enabled = False
+        handler = manager.Handler.__new__(manager.Handler)
+        handler.server = _FakeServer()
+        self.assertFalse(handler.uses_https())
+        handler.server.tls_enabled = True
+        self.assertTrue(handler.uses_https())
+
 
 class ChannelProfileTests(unittest.TestCase):
     def test_profiles_normalize_and_whitelist(self) -> None:
@@ -2239,6 +2248,22 @@ class ProxyAuthTests(unittest.TestCase):
         manager.save_channel_auth(0, False, "user1", "")
         self.assertFalse(manager.verify_channel_auth(0, "anyone", "anything"))
 
+    def test_channel_password_not_stored_in_plaintext(self) -> None:
+        manager.save_channel_auth(0, True, "user1", "S3cret!pass")
+        cfg = json.loads((manager.DATA_DIR / "ui_auth.json").read_text(encoding="utf-8"))
+        entry = cfg["channel_proxy_auth"]["0"]
+        self.assertNotIn("password", entry)
+        self.assertTrue(entry.get("password_hash"))
+        # 回读配置不返回明文字段。
+        auth = manager.get_channel_auth_config(0)
+        self.assertNotIn("password", auth)
+        self.assertTrue(auth["password_set"])
+        # 留空口令再次保存应沿用原哈希，校验仍通过，且不落明文。
+        manager.save_channel_auth(0, True, "user1", "")
+        self.assertTrue(manager.verify_channel_auth(0, "user1", "S3cret!pass"))
+        cfg2 = json.loads((manager.DATA_DIR / "ui_auth.json").read_text(encoding="utf-8"))
+        self.assertNotIn("password", cfg2["channel_proxy_auth"]["0"])
+
     def test_provider_integration_with_proxy_server(self) -> None:
         port = manager.LOCAL_PROXY_PORT
         manager.save_channel_auth(0, True, "proxyuser", "proxy-pass-123")
@@ -2323,6 +2348,66 @@ class ProxyAuthTests(unittest.TestCase):
         # 旧的节点详情凭据入口与节点级端点已移除。
         self.assertNotIn('id="detail_auth"', html)
         self.assertNotIn("./api/node_auth", html)
+
+
+class ProxyTrafficStatsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.port = 47921
+        proxy_server._activity_by_port.pop(self.port, None)
+
+    def tearDown(self) -> None:
+        proxy_server._activity_by_port.pop(self.port, None)
+
+    def test_activity_fields_and_reset(self) -> None:
+        activity = proxy_server.register_channel_activity(self.port)
+        activity["connected"] = 1
+        activity["total_conn"] = activity.get("total_conn", 0) + 3
+        activity["rx_bytes"] += 1500
+        activity["tx_bytes"] += 2048
+
+        snap = proxy_server.channel_activity(self.port)
+        self.assertEqual(snap["connected"], 1)
+        self.assertEqual(snap["total_conn"], 3)
+        self.assertEqual(snap["rx_bytes"], 1500)
+        self.assertEqual(snap["tx_bytes"], 2048)
+        self.assertGreater(snap["started_at"], 0)
+
+        proxy_server.reset_channel_traffic(self.port)
+        after = proxy_server.channel_activity(self.port)
+        self.assertEqual(after["rx_bytes"], 0)
+        self.assertEqual(after["tx_bytes"], 0)
+        self.assertEqual(after["total_conn"], 0)
+        # 在线连接数与心跳时间保留。
+        self.assertEqual(after["connected"], 1)
+
+    def test_channel_traffic_stats_shape(self) -> None:
+        proxy_server.register_channel_activity(self.port)
+        stats = manager._channel_traffic_stats(self.port)
+        for key in ("connected", "total_conn", "rx_bytes", "tx_bytes", "uptime_seconds"):
+            self.assertIn(key, stats)
+        self.assertGreaterEqual(stats["uptime_seconds"], 0)
+
+
+class WebErrorSanitizeTest(unittest.TestCase):
+    def _handler(self):
+        return manager.Handler.__new__(manager.Handler)
+
+    def test_value_error_message_passthrough(self) -> None:
+        h = self._handler()
+        self.assertEqual(h._safe_error(ValueError("端口被占用")), "端口被占用")
+
+    def test_internal_error_masked(self) -> None:
+        h = self._handler()
+        message = h._safe_error(OSError("打开 /etc/secrets/xxx 失败"))
+        self.assertNotIn("/etc/secrets", message)
+        self.assertNotIn("xxx", message)
+        self.assertIn("内部错误", message)
+
+    def test_version_string_hides_runtime(self) -> None:
+        h = self._handler()
+        label = h.version_string()
+        self.assertNotIn("Python", label)
+        self.assertNotIn("BaseHTTP", label)
 
 
 if __name__ == "__main__":

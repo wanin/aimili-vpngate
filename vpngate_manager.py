@@ -15,6 +15,7 @@ import shlex
 import signal
 import errno
 import socket
+import ssl
 import subprocess
 import tempfile
 import threading
@@ -128,6 +129,19 @@ def normalize_channel_count(value: Any) -> int:
     except (TypeError, ValueError):
         return 1
     return max(1, min(MAX_PROXY_CHANNELS, parsed))
+
+
+def _channel_traffic_stats(port: int) -> dict[str, Any]:
+    """汇总某代理端口的在线连接、累计连接与上下行流量（字节）及运行时长。"""
+    activity = proxy_server.channel_activity(port)
+    started = float(activity.get("started_at") or time.time())
+    return {
+        "connected": int(activity.get("connected", 0)),
+        "total_conn": int(activity.get("total_conn", 0)),
+        "rx_bytes": int(activity.get("rx_bytes", 0)),
+        "tx_bytes": int(activity.get("tx_bytes", 0)),
+        "uptime_seconds": max(0, int(time.time() - started)),
+    }
 
 
 def normalize_channel_index_list(value: Any, count: int | None = None) -> list[int]:
@@ -311,6 +325,9 @@ CHANNEL_STUCK_NO_TRAFFIC_SECONDS = 180
 UI_HOST = os.environ.get("UI_HOST", "0.0.0.0")
 UI_SESSION_TTL_SECONDS = env_int("UI_SESSION_TTL_SECONDS", 12 * 3600, 60, 30 * 86400)
 UI_TRUST_LOOPBACK_PROXY = os.environ.get("UI_TRUST_LOOPBACK_PROXY") == "1"
+# 可选：为 Web 后台启用 TLS（HTTPS）。证书与私钥 PEM 路径同时提供且可读才生效，否则保持 HTTP。
+UI_TLS_CERT = os.environ.get("UI_TLS_CERT", "").strip()
+UI_TLS_KEY = os.environ.get("UI_TLS_KEY", "").strip()
 POLICY_ROUTE_TABLE = env_int("VPNGATE_ROUTE_TABLE", 19709, 256, 2**31 - 1)
 POLICY_ROUTE_PRIORITY = env_int("VPNGATE_ROUTE_PRIORITY", 19709, 1, 32765)
 POLICY_ROUTE_PROTOCOL = "231"
@@ -687,6 +704,14 @@ def load_ui_config() -> dict[str, Any]:
         config.pop("external_ports", None)
         # 旧版本的全局公网总开关已下放到通道级，此处丢弃，不再迁移。
         config.pop("proxy_external_enabled", None)
+
+        # 清理旧版本通道鉴权条目里残留的口令明文字段（口令只保留 PBKDF2 哈希）。
+        auth_table = config.get("channel_proxy_auth")
+        if isinstance(auth_table, dict):
+            for _entry in auth_table.values():
+                if isinstance(_entry, dict) and "password" in _entry:
+                    _entry.pop("password", None)
+                    updated = True
 
         if not auth_file.exists() or updated:
             try:
@@ -1887,7 +1912,7 @@ def start_web_update(expected_version: str = "") -> dict[str, Any]:
                         "running": False,
                         "phase": "failed",
                         "message": "升级失败，线上文件保持原样",
-                        "error": str(exc),
+                        "error": str(exc) if isinstance(exc, ValueError) else "升级过程出现内部错误，请查看后台日志",
                         "updated_at": time.time(),
                     }
                 )
@@ -2720,12 +2745,11 @@ def get_channel_auth_config(index: Any) -> dict[str, Any]:
         entry = {}
     # 兼容旧字段 enabled：旧版本把“鉴权启用”记在 enabled，新版本统一为 external（公网开放）。
     external = bool(entry.get("external", entry.get("enabled", False)))
-    plain = str(entry.get("password") or "")
+    # 注意：通道口令只保存 PBKDF2 哈希，不再落盘明文，也不向前端回传明文。
     return {
         "external": external,
         "username": str(entry.get("username") or ""),
         "password_hash": str(entry.get("password_hash") or ""),
-        "password": plain,
         "password_set": bool(entry.get("password_hash")),
     }
 
@@ -2755,19 +2779,20 @@ def save_channel_auth(index: Any, external: Any, username: Any, password: Any) -
     if not isinstance(existing, dict):
         existing = {}
     existing_hash = str(existing.get("password_hash") or "")
-    existing_plain = str(existing.get("password") or "")
+    new_hash = existing_hash
     if external_flag:
         if not uname:
             raise ValueError("开放公网接入时账号不能为空")
         if not pwd and not existing_hash:
             raise ValueError("开放公网接入时必须设置口令")
-        new_plain = pwd if pwd else existing_plain
-        new_hash = auth_store.hash_password(pwd) if pwd else existing_hash
+        if pwd:
+            new_hash = auth_store.hash_password(pwd)
+        # 只保存哈希；清除旧版本可能残留的明文字段，不再落盘口令。
+        existing.pop("password", None)
         table[str(idx)] = {
             "external": True,
             "username": uname,
             "password_hash": new_hash,
-            "password": new_plain,
         }
     else:
         table.pop(str(idx), None)
@@ -7012,8 +7037,10 @@ function _randomAuthString(chars, len) {
 }
 
 let channelAuthIndex = -1;
-// 会话内兜底缓存；明文凭据已由后端保存并回显，刷新后仍可查看。
+// 会话内未保存的草稿缓存；仅存本次打开弹窗期间的输入，刷新即失，后端不回传口令明文。
 const channelAuthMemory = {};
+// 后端记录的该通道是否已设置过口令（仅布尔，不含明文）。
+let channelAuthPasswordSet = false;
 
 function channelAuthChannel() {
   return (state.proxy_channels || []).find(c => c.index === channelAuthIndex) || null;
@@ -7073,6 +7100,7 @@ async function openChannelAuthModal(index) {
   channelAuthIndex = Number(index) || 0;
   $("na_error").style.display = "none";
   $("na_password").value = "";
+  channelAuthPasswordSet = false;
   resetChannelAuthPasswordVisibility();
   $("na_subtitle").textContent = channelAuthTitle();
   $("na_allow").checked = false;
@@ -7086,9 +7114,10 @@ async function openChannelAuthModal(index) {
     const res = await fetchPanel(`./api/channel_auth?channel=${encodeURIComponent(channelAuthIndex)}`, { cache: "no-store" }, 15000);
     const j = await readJsonResponse(res, "加载访问凭据失败");
     if (j && j.ok) {
+      channelAuthPasswordSet = !!j.password_set;
       $("na_allow").checked = !!j.external;
       $("na_username").value = j.username || "";
-      $("na_password").value = j.password || "";
+      // 口令不回显：已设置过时留空表示沿用原口令，需要改口令时重新输入。
       const mem = channelAuthMemory[channelAuthIndex];
       if (mem) {
         if (mem.username) $("na_username").value = mem.username;
@@ -7102,6 +7131,8 @@ async function openChannelAuthModal(index) {
       if (mem.password) $("na_password").value = mem.password;
     }
   }
+  const pwInput = $("na_password");
+  if (pwInput) pwInput.placeholder = channelAuthPasswordSet ? "留空则不修改原口令" : "外部接入口令";
   if ($("na_allow").checked && !$("na_username").value.trim()) {
     randomChannelAuthCredentials();
   }
@@ -7121,8 +7152,13 @@ async function saveChannelAuth(e) {
   const open = $("na_allow").checked;
   const memUser = $("na_username").value.trim();
   const memPass = $("na_password").value;
-  if (open && (!memUser || !memPass)) {
-    errorDiv.textContent = "开放公网接入时必须填写账号和口令";
+  if (open && !memUser) {
+    errorDiv.textContent = "开放公网接入时必须填写账号";
+    errorDiv.style.display = "block";
+    return;
+  }
+  if (open && !memPass && !channelAuthPasswordSet) {
+    errorDiv.textContent = "开放公网接入时必须设置口令";
     errorDiv.style.display = "block";
     return;
   }
@@ -7142,7 +7178,11 @@ async function saveChannelAuth(e) {
     const data = await readJsonResponse(res, "保存访问凭据失败");
     if (res.ok && data.ok) {
       if (open && memUser) {
-        channelAuthMemory[channelAuthIndex] = { username: memUser, password: memPass };
+        const prev = channelAuthMemory[channelAuthIndex] || {};
+        channelAuthMemory[channelAuthIndex] = {
+          username: memUser,
+          password: memPass || prev.password || ""
+        };
       } else {
         delete channelAuthMemory[channelAuthIndex];
       }
@@ -8033,16 +8073,47 @@ async function loadGatewayStatus() {
   }
 }
 
+function formatBytes(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return n + " B";
+  const units = ["KB", "MB", "GB", "TB"];
+  let u = -1;
+  do { n /= 1024; u++; } while (n >= 1024 && u < units.length - 1);
+  return n.toFixed(n >= 100 ? 0 : 1) + " " + units[u];
+}
+
+function formatUptime(sec) {
+  sec = Math.max(0, Number(sec) || 0);
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60);
+  if (h > 0) return `${h} 时 ${m} 分`;
+  if (m > 0) return `${m} 分 ${sec % 60} 秒`;
+  return `${sec} 秒`;
+}
+
+async function resetChannelTraffic(channel) {
+  if (channel === null || channel === undefined) return;
+  try {
+    const res = await fetchPanel("./api/channel_traffic_reset", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ channel }),
+    }, 15000);
+    const data = await res.json();
+    if (data.ok) loadGatewayStatus();
+  } catch (e) { console.error("流量清零失败", e); }
+}
+
 function renderGatewayServices(services) {
   const container = $("gateway_services_list");
   if (!container) return;
-  
+
   let html = "";
   services.forEach(s => {
     const statusText = s.status === "running" ? "正在运行" : "已停止";
     const badgeClass = s.status === "running" ? "available" : "unavailable";
     const statusPulse = s.status === "running" ? '<span class="badge-pulse"></span>' : '';
-    
+    const stats = s.stats || null;
+
     html += `
       <div style="background: rgba(255, 255, 255, 0.02); border: 1px solid var(--border-color); border-radius: 10px; padding: 12px 16px; display: flex; flex-direction: column; gap: 6px;">
         <div style="display: flex; justify-content: space-between; align-items: center;">
@@ -8050,6 +8121,12 @@ function renderGatewayServices(services) {
           <span class="badge ${badgeClass}">${statusPulse}${statusText}</span>
         </div>
         <div style="font-size: 12px; color: var(--text-secondary);">${esc(s.details || "-")}</div>
+        ${stats ? `
+          <div style="font-size: 12px; color: var(--text-secondary); display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;">
+            <span>在线 ${stats.connected} · 累计 ${stats.total_conn} 次 · ↓ ${formatBytes(stats.tx_bytes)} · ↑ ${formatBytes(stats.rx_bytes)} · 运行 ${formatUptime(stats.uptime_seconds)}</span>
+            <button class="btn-secondary" style="font-size: 11px; padding: 3px 8px;" onclick="resetChannelTraffic(${s.channel})">清零</button>
+          </div>
+        ` : ''}
         ${s.error ? `
           <div style="font-size: 12px; color: var(--danger); background: rgba(244,63,94,0.08); border: 1px solid rgba(244,63,94,0.15); border-radius: 6px; padding: 6px 10px; margin-top: 4px; line-height: 1.4;">
             ⚠️ 诊断原因: ${esc(s.error)}
@@ -8489,6 +8566,9 @@ def clear_login_failures(address: str) -> None:
 
 class Handler(BaseHTTPRequestHandler):
     def uses_https(self) -> bool:
+        # 服务端自身已启用 TLS 封装时，直连即为 HTTPS。
+        if getattr(self.server, "tls_enabled", False):
+            return True
         if not UI_TRUST_LOOPBACK_PROXY:
             return False
         address = ipaddress.ip_address(self.client_address[0])
@@ -8514,6 +8594,18 @@ class Handler(BaseHTTPRequestHandler):
             )
         except ValueError:
             return False
+
+    def version_string(self) -> str:
+        # 不暴露底层 HTTP 库与 Python 版本。
+        return "AimiliVPN"
+
+    def _safe_error(self, exc: Exception) -> str:
+        # 业务校验异常（ValueError）的提示面向用户，可透传；其余未预期异常
+        # 只记录到后台日志，不把内部路径/堆栈/库信息回传给前端。
+        if isinstance(exc, ValueError):
+            return str(exc)
+        log_to_json("ERROR", "Web", f"未处理的后台异常: {type(exc).__name__}: {exc}")
+        return "服务器内部错误，请查看后台日志"
 
     def send_response(self, code, message=None):
         super().send_response(code, message)
@@ -8759,7 +8851,9 @@ class Handler(BaseHTTPRequestHandler):
                 "name": "本地代理网关",
                 "status": "running" if proxy_ok else "stopped",
                 "details": f"监听地址: {LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}",
-                "error": proxy_err
+                "error": proxy_err,
+                "channel": 0,
+                "stats": _channel_traffic_stats(LOCAL_PROXY_PORT),
             }
             ovpn_ok = active_openvpn_running()
             ovpn_err = ""
@@ -8839,6 +8933,8 @@ class Handler(BaseHTTPRequestHandler):
                     "status": "running" if channel_ok else "stopped",
                     "details": " · ".join(details_parts),
                     "error": channel_err,
+                    "channel": extra_index,
+                    "stats": _channel_traffic_stats(channel_port),
                 })
             now = time.time()
             server_uptime = now - server_start_time
@@ -8883,7 +8979,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 self.send_json({"ok": True, "entries": blacklist_entries()})
             except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                self.send_json({"ok": False, "error": self._safe_error(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
         elif effective_path == "/api/channel_auth":
             try:
                 query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
@@ -8894,13 +8990,12 @@ class Handler(BaseHTTPRequestHandler):
                     "channel": _normalize_channel_index(channel_index),
                     "external": auth["external"],
                     "username": auth["username"],
-                    "password": auth["password"],
                     "password_set": auth["password_set"],
                 })
             except ValueError as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
             except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                self.send_json({"ok": False, "error": self._safe_error(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
         else:
             self.send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
@@ -8979,7 +9074,7 @@ class Handler(BaseHTTPRequestHandler):
                             HTTPStatus.FORBIDDEN,
                         )
             except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                self.send_json({"ok": False, "error": self._safe_error(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
             return
 
         if effective_path == "/api/logout":
@@ -9009,7 +9104,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(body)
             except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                self.send_json({"ok": False, "error": self._safe_error(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
             return
 
         if not self.is_authorized():
@@ -9123,7 +9218,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self.send_json({"ok": True, "restart_needed": False, "reauth_required": reauth_required, "message": "账号密码配置更新成功，已即时生效！"})
             except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                self.send_json({"ok": False, "error": self._safe_error(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
             return
 
         elif effective_path == "/api/update_settings":
@@ -9229,7 +9324,7 @@ class Handler(BaseHTTPRequestHandler):
                     message = policy_message or "配置更新成功，已即时生效！"
                     self.send_json({"ok": True, "restart_needed": False, "message": message})
             except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                self.send_json({"ok": False, "error": self._safe_error(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
             return
 
         elif effective_path == "/api/update_routing":
@@ -9274,7 +9369,7 @@ class Handler(BaseHTTPRequestHandler):
                 
                 self.send_json({"ok": True, "message": policy_message or "出站路由配置更新成功，已即时生效！"})
             except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                self.send_json({"ok": False, "error": self._safe_error(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
             return
 
         elif effective_path == "/api/toggle_favorite":
@@ -9307,7 +9402,7 @@ class Handler(BaseHTTPRequestHandler):
                 
                 self.send_json({"ok": True, "favorite_node_ids": fav_ids, "message": policy_message or ""})
             except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                self.send_json({"ok": False, "error": self._safe_error(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
             return
 
         elif effective_path == "/api/blacklist_toggle":
@@ -9332,7 +9427,7 @@ class Handler(BaseHTTPRequestHandler):
                     "blacklist": load_blacklist(),
                 })
             except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                self.send_json({"ok": False, "error": self._safe_error(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
             return
 
         elif effective_path == "/api/blacklist_clear":
@@ -9340,7 +9435,23 @@ class Handler(BaseHTTPRequestHandler):
                 clear_blacklist()
                 self.send_json({"ok": True, "entries": []})
             except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                self.send_json({"ok": False, "error": self._safe_error(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+            return
+
+        elif effective_path == "/api/channel_traffic_reset":
+            try:
+                payload = self.read_json_body()
+                index = _normalize_channel_index(payload.get("channel"))
+                cfg = load_ui_config()
+                max_count = normalize_channel_count(cfg.get("proxy_channel_count"))
+                if index is None or not (0 <= index < max_count):
+                    raise ValueError("通道序号无效")
+                proxy_server.reset_channel_traffic(LOCAL_PROXY_PORT + index)
+                self.send_json({"ok": True, "stats": _channel_traffic_stats(LOCAL_PROXY_PORT + index)})
+            except ValueError as exc:
+                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+            except Exception as exc:
+                self.send_json({"ok": False, "error": self._safe_error(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
             return
 
         elif effective_path == "/api/channel_auth_save":
@@ -9360,14 +9471,14 @@ class Handler(BaseHTTPRequestHandler):
             except (TypeError, ValueError) as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.CONFLICT)
             except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                self.send_json({"ok": False, "error": self._safe_error(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
             return
 
         if effective_path == "/api/check":
             try:
                 self.send_json({"ok": True, "message": maintain_valid_nodes(force=True)})
             except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                self.send_json({"ok": False, "error": self._safe_error(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
         elif effective_path == "/api/refresh_nodes":
             try:
                 payload = self.read_json_body()
@@ -9397,7 +9508,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
             except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                self.send_json({"ok": False, "error": self._safe_error(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
         elif effective_path == "/api/test_nodes":
             try:
                 payload = self.read_json_body(max_bytes=262144)
@@ -9419,7 +9530,7 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     maintenance_lock.release()
             except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                self.send_json({"ok": False, "error": self._safe_error(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
         elif effective_path == "/api/disconnect":
             try:
                 cancel_background_refill()
@@ -9438,7 +9549,7 @@ class Handler(BaseHTTPRequestHandler):
                 last_proxy_failure_node_id = ""
                 self.send_json({"ok": True})
             except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                self.send_json({"ok": False, "error": self._safe_error(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
         elif effective_path == "/api/connect":
             previous_node_id = active_openvpn_node_id if active_openvpn_running() else ""
             try:
@@ -9457,14 +9568,14 @@ class Handler(BaseHTTPRequestHandler):
                     args=(previous_node_id,),
                     daemon=True,
                 ).start()
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                self.send_json({"ok": False, "error": self._safe_error(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
             except Exception as exc:
                 threading.Thread(
                     target=recover_after_manual_connect_failure,
                     args=(previous_node_id,),
                     daemon=True,
                 ).start()
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                self.send_json({"ok": False, "error": self._safe_error(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
         elif effective_path in ("/api/channel_switch", "/api/channel_disconnect", "/api/channel_connect"):
             try:
                 payload = self.read_json_body()
@@ -9482,7 +9593,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.CONFLICT)
             except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                self.send_json({"ok": False, "error": self._safe_error(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
         elif effective_path == "/api/update_channel_profile":
             try:
                 payload = self.read_json_body()
@@ -9504,7 +9615,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.CONFLICT)
             except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                self.send_json({"ok": False, "error": self._safe_error(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
         elif effective_path == "/api/test_node":
             try:
                 payload = self.read_json_body()
@@ -9521,7 +9632,7 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     maintenance_lock.release()
             except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                self.send_json({"ok": False, "error": self._safe_error(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
         elif effective_path == "/api/test_proxy":
             try:
                 self.read_request_body()
@@ -9552,7 +9663,7 @@ class Handler(BaseHTTPRequestHandler):
                     "channels": probe_results,
                 })
             except Exception as exc:
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+                self.send_json({"ok": False, "error": self._safe_error(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
         else:
             self.send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
 
@@ -9619,6 +9730,17 @@ def main() -> None:
         server, UI_PORT = panel_access.bind_available(
             lambda host, port: DualStackHTTPServer((host, port), Handler), UI_HOST, UI_PORT, exclude=(LOCAL_PROXY_PORT,)
         )
+        tls_enabled = False
+        if UI_TLS_CERT and UI_TLS_KEY and Path(UI_TLS_CERT).is_file() and Path(UI_TLS_KEY).is_file():
+            try:
+                server.socket = ssl.wrap_socket(
+                    server.socket, certfile=UI_TLS_CERT, keyfile=UI_TLS_KEY, server_side=True
+                )
+                tls_enabled = True
+            except OSError as exc:
+                proxy_listener.close()
+                raise ValueError(f"Web 后台 TLS 证书加载失败: {exc}") from exc
+        server.tls_enabled = tls_enabled
         if cfg["host"] in ("::", "::1", "") and server.address_family == socket.AF_INET:
             UI_HOST = server.server_address[0]
         if (cfg["host"], cfg["port"], cfg["proxy_port"]) != (UI_HOST, UI_PORT, LOCAL_PROXY_PORT):
@@ -9668,7 +9790,8 @@ def main() -> None:
     threading.Thread(target=background_proxy_checker, daemon=True).start()
     threading.Thread(target=active_node_pinger, daemon=True).start()
     
-    print(f"UI: http://{UI_HOST}:{UI_PORT}/", flush=True)
+    ui_scheme = "https" if getattr(server, "tls_enabled", False) else "http"
+    print(f"UI: {ui_scheme}://{UI_HOST}:{UI_PORT}/", flush=True)
     print(f"Proxy: http://{LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}", flush=True)
     try:
         with server:

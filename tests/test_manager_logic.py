@@ -2452,7 +2452,9 @@ class ProxyAuthTests(unittest.TestCase):
         self.assertNotIn("./api/node_auth", html)
 
 
-class ProxyTrafficStatsTest(unittest.TestCase):
+class GatewayDiagnosticsTest(unittest.TestCase):
+    """网关自检：通道心跳与网卡信息（原流量统计已下线）。"""
+
     def setUp(self) -> None:
         self.port = 47921
         proxy_server._activity_by_port.pop(self.port, None)
@@ -2460,34 +2462,49 @@ class ProxyTrafficStatsTest(unittest.TestCase):
     def tearDown(self) -> None:
         proxy_server._activity_by_port.pop(self.port, None)
 
-    def test_activity_fields_and_reset(self) -> None:
+    def test_activity_keeps_liveness_without_byte_counters(self) -> None:
         activity = proxy_server.register_channel_activity(self.port)
         activity["connected"] = 1
-        activity["total_conn"] = activity.get("total_conn", 0) + 3
-        activity["rx_bytes"] += 1500
-        activity["tx_bytes"] += 2048
+        activity["last_conn"] = 1000.0
 
         snap = proxy_server.channel_activity(self.port)
         self.assertEqual(snap["connected"], 1)
-        self.assertEqual(snap["total_conn"], 3)
-        self.assertEqual(snap["rx_bytes"], 1500)
-        self.assertEqual(snap["tx_bytes"], 2048)
         self.assertGreater(snap["started_at"], 0)
+        for removed in ("total_conn", "rx_bytes", "tx_bytes"):
+            self.assertNotIn(removed, snap)
+        self.assertFalse(hasattr(proxy_server, "reset_channel_traffic"))
 
-        proxy_server.reset_channel_traffic(self.port)
-        after = proxy_server.channel_activity(self.port)
-        self.assertEqual(after["rx_bytes"], 0)
-        self.assertEqual(after["tx_bytes"], 0)
-        self.assertEqual(after["total_conn"], 0)
-        # 在线连接数与心跳时间保留。
-        self.assertEqual(after["connected"], 1)
-
-    def test_channel_traffic_stats_shape(self) -> None:
+    def test_heartbeat_shape_for_primary_channel(self) -> None:
         proxy_server.register_channel_activity(self.port)
-        stats = manager._channel_traffic_stats(self.port)
-        for key in ("connected", "total_conn", "rx_bytes", "tx_bytes", "uptime_seconds"):
-            self.assertIn(key, stats)
-        self.assertGreaterEqual(stats["uptime_seconds"], 0)
+        heartbeat = manager._channel_heartbeat(self.port, True)
+        for key in ("last_at", "age_seconds", "check_interval_seconds", "online"):
+            self.assertIn(key, heartbeat)
+        self.assertEqual(heartbeat["check_interval_seconds"], manager.CHECK_INTERVAL_SECONDS)
+        self.assertEqual(heartbeat["online"], 0)
+
+    def test_heartbeat_prefers_channel_health_time(self) -> None:
+        proxy_server._activity_by_port.pop(self.port, None)
+        heartbeat = manager._channel_heartbeat(self.port, False, healthy_at=12345.0)
+        self.assertEqual(heartbeat["last_at"], 12345)
+        self.assertEqual(heartbeat["check_interval_seconds"], 0)
+
+    def test_nic_payload_contains_tunnel_and_uplink(self) -> None:
+        nic = manager._channel_nic("tun0")
+        self.assertEqual(set(nic), {"tunnel", "uplink"})
+        self.assertEqual(nic["tunnel"]["name"], "tun0")
+        for dev in (nic["tunnel"], nic["uplink"]):
+            for key in ("name", "ip", "state", "mtu"):
+                self.assertIn(key, dev)
+
+    def test_net_dev_info_missing_interface_is_empty(self) -> None:
+        info = manager._net_dev_info("")
+        self.assertEqual(info["name"], "")
+        self.assertEqual(info["ip"], "")
+        self.assertEqual(info["mtu"], 0)
+
+    def test_gateway_status_has_no_traffic_stats(self) -> None:
+        self.assertFalse(hasattr(manager, "_channel_traffic_stats"))
+        self.assertNotIn("channel_traffic_reset", manager.INDEX_HTML)
 
 
 class WebErrorSanitizeTest(unittest.TestCase):

@@ -132,17 +132,69 @@ def normalize_channel_count(value: Any) -> int:
     return max(1, min(MAX_PROXY_CHANNELS, parsed))
 
 
-def _channel_traffic_stats(port: int) -> dict[str, Any]:
-    """汇总某代理端口的在线连接、累计连接与上下行流量（字节）及运行时长。"""
+def _net_dev_info(interface: str) -> dict[str, Any]:
+    """读取网卡的 IPv4 地址、链路状态与 MTU（Linux 走 iproute2 与 /sys，失败时留空）。"""
+    info: dict[str, Any] = {"name": interface or "", "ip": "", "state": "", "mtu": 0}
+    if not interface:
+        return info
+    try:
+        proc = subprocess.run(
+            ["ip", "-4", "-o", "addr", "show", "dev", interface],
+            capture_output=True, text=True, timeout=2,
+        )
+        if proc.returncode == 0:
+            matched = re.search(r"\binet\s+(\d{1,3}(?:\.\d{1,3}){3})", proc.stdout)
+            if matched:
+                info["ip"] = matched.group(1)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    sys_net = Path("/sys/class/net") / interface
+    try:
+        info["mtu"] = int((sys_net / "mtu").read_text(encoding="utf-8").strip() or 0)
+    except (OSError, ValueError):
+        pass
+    try:
+        info["state"] = (sys_net / "operstate").read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    if not info["state"] and not info["mtu"]:
+        info["state"] = "不存在"
+    return info
+
+
+def _uplink_interface() -> str:
+    """默认路由所在网卡，用于在网关自检里展示物理出口链路。"""
+    try:
+        proc = subprocess.run(["ip", "route", "show", "default"], capture_output=True, text=True, timeout=2)
+        matched = re.search(r"\bdev\s+(\S+)", proc.stdout)
+        if matched:
+            return matched.group(1)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
+def _channel_heartbeat(port: int, primary: bool, healthy_at: float = 0.0) -> dict[str, Any]:
+    """通道心跳：主通道取后台巡检线程心跳，附加通道优先取其最近健康时间。"""
+    now = time.time()
+    stamps: list[float] = []
+    if primary:
+        stamps.extend([last_pinger_heartbeat, last_checker_heartbeat, last_collector_heartbeat])
+    if healthy_at > 0:
+        stamps.append(float(healthy_at))
     activity = proxy_server.channel_activity(port)
-    started = float(activity.get("started_at") or time.time())
+    stamps.append(max(float(activity.get("last_conn") or 0.0), float(activity.get("last_traffic") or 0.0)))
+    last_at = max(stamps) if stamps else 0.0
     return {
-        "connected": int(activity.get("connected", 0)),
-        "total_conn": int(activity.get("total_conn", 0)),
-        "rx_bytes": int(activity.get("rx_bytes", 0)),
-        "tx_bytes": int(activity.get("tx_bytes", 0)),
-        "uptime_seconds": max(0, int(time.time() - started)),
+        "last_at": int(last_at) if last_at > 0 else 0,
+        "age_seconds": int(now - last_at) if last_at > 0 else None,
+        "check_interval_seconds": CHECK_INTERVAL_SECONDS if primary else 0,
+        "online": int(activity.get("connected", 0)),
     }
+
+
+def _channel_nic(tunnel_dev: str) -> dict[str, Any]:
+    return {"tunnel": _net_dev_info(tunnel_dev), "uplink": _net_dev_info(_uplink_interface())}
 
 
 def normalize_channel_index_list(value: Any, count: int | None = None) -> list[int]:
@@ -8141,17 +8193,27 @@ function formatUptime(sec) {
   return `${sec} 秒`;
 }
 
-async function resetChannelTraffic(channel) {
-  if (channel === null || channel === undefined) return;
-  try {
-    const res = await fetchPanel("./api/channel_traffic_reset", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ channel }),
-    }, 15000);
-    const data = await res.json();
-    if (data.ok) loadGatewayStatus();
-  } catch (e) { console.error("流量清零失败", e); }
+function formatHeartbeat(hb) {
+  if (!hb) return "-";
+  const cycle = hb.check_interval_seconds ? ` · 巡检周期 ${hb.check_interval_seconds} 秒` : "";
+  const online = ` · 在线 ${Number(hb.online) || 0} 连接`;
+  if (!hb.last_at) return `等待首次心跳${cycle}${online}`;
+  const t = new Date(hb.last_at * 1000).toLocaleTimeString("zh-CN", {hour12: false});
+  return `${t}（${hb.age_seconds} 秒前）${cycle}${online}`;
+}
+
+function formatNic(nic) {
+  if (!nic) return "-";
+  const part = dev => {
+    if (!dev || !dev.name) return "";
+    const bits = [dev.name];
+    if (dev.ip) bits.push(dev.ip);
+    if (dev.mtu) bits.push(`MTU ${dev.mtu}`);
+    if (dev.state) bits.push(dev.state);
+    return bits.join(" ");
+  };
+  const tunnel = part(nic.tunnel), uplink = part(nic.uplink);
+  return [tunnel ? `隧道 ${tunnel}` : "", uplink ? `出口 ${uplink}` : ""].filter(Boolean).join(" · ") || "-";
 }
 
 function renderGatewayServices(services) {
@@ -8163,7 +8225,8 @@ function renderGatewayServices(services) {
     const statusText = s.status === "running" ? "正在运行" : "已停止";
     const badgeClass = s.status === "running" ? "available" : "unavailable";
     const statusPulse = s.status === "running" ? '<span class="badge-pulse"></span>' : '';
-    const stats = s.stats || null;
+    const heartbeat = s.heartbeat || null;
+    const nic = s.nic || null;
 
     html += `
       <div style="background: rgba(255, 255, 255, 0.02); border: 1px solid var(--border-color); border-radius: 10px; padding: 12px 16px; display: flex; flex-direction: column; gap: 6px;">
@@ -8172,10 +8235,10 @@ function renderGatewayServices(services) {
           <span class="badge ${badgeClass}">${statusPulse}${statusText}</span>
         </div>
         <div style="font-size: 12px; color: var(--text-secondary);">${esc(s.details || "-")}</div>
-        ${stats ? `
-          <div style="font-size: 12px; color: var(--text-secondary); display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;">
-            <span>在线 ${stats.connected} · 累计 ${stats.total_conn} 次 · ↓ ${formatBytes(stats.tx_bytes)} · ↑ ${formatBytes(stats.rx_bytes)} · 运行 ${formatUptime(stats.uptime_seconds)}</span>
-            <button class="btn-secondary" style="font-size: 11px; padding: 3px 8px;" onclick="resetChannelTraffic(${s.channel})">清零</button>
+        ${(heartbeat || nic) ? `
+          <div style="font-size: 12px; color: var(--text-secondary); display: flex; flex-direction: column; gap: 3px;">
+            ${heartbeat ? `<span>心跳：${esc(formatHeartbeat(heartbeat))}</span>` : ''}
+            ${nic ? `<span>网卡：${esc(formatNic(nic))}</span>` : ''}
           </div>
         ` : ''}
         ${s.error ? `
@@ -8952,7 +9015,8 @@ class Handler(BaseHTTPRequestHandler):
                 "details": f"监听地址: {LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}",
                 "error": proxy_err,
                 "channel": 0,
-                "stats": _channel_traffic_stats(LOCAL_PROXY_PORT),
+                "heartbeat": _channel_heartbeat(LOCAL_PROXY_PORT, True),
+                "nic": _channel_nic("tun0"),
             }
             ovpn_ok = active_openvpn_running()
             ovpn_err = ""
@@ -9033,7 +9097,10 @@ class Handler(BaseHTTPRequestHandler):
                     "details": " · ".join(details_parts),
                     "error": channel_err,
                     "channel": extra_index,
-                    "stats": _channel_traffic_stats(channel_port),
+                    "heartbeat": _channel_heartbeat(
+                        channel_port, False, float(chan_snapshot.get("last_healthy_at") or 0.0) if chan_snapshot else 0.0
+                    ),
+                    "nic": _channel_nic(str(chan_snapshot.get("dev") or f"tun{extra_index}") if chan_snapshot else f"tun{extra_index}"),
                 })
             now = time.time()
             server_uptime = now - server_start_time
@@ -9547,22 +9614,6 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 clear_blacklist()
                 self.send_json({"ok": True, "entries": []})
-            except Exception as exc:
-                self.send_json({"ok": False, "error": self._safe_error(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
-            return
-
-        elif effective_path == "/api/channel_traffic_reset":
-            try:
-                payload = self.read_json_body()
-                index = _normalize_channel_index(payload.get("channel"))
-                cfg = load_ui_config()
-                max_count = normalize_channel_count(cfg.get("proxy_channel_count"))
-                if index is None or not (0 <= index < max_count):
-                    raise ValueError("通道序号无效")
-                proxy_server.reset_channel_traffic(LOCAL_PROXY_PORT + index)
-                self.send_json({"ok": True, "stats": _channel_traffic_stats(LOCAL_PROXY_PORT + index)})
-            except ValueError as exc:
-                self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
             except Exception as exc:
                 self.send_json({"ok": False, "error": self._safe_error(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
             return

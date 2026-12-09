@@ -2506,6 +2506,11 @@ class GatewayDiagnosticsTest(unittest.TestCase):
         self.assertFalse(hasattr(manager, "_channel_traffic_stats"))
         self.assertNotIn("channel_traffic_reset", manager.INDEX_HTML)
 
+    def test_gateway_card_is_single_detail_line(self) -> None:
+        # 网关自检卡片只保留「名称 + 状态徽章 + 一行详情」，不再有独立的心跳/网卡两行。
+        for removed in ("formatHeartbeat", "formatNic", "心跳：", "网卡：", "巡检周期", "在线 "):
+            self.assertNotIn(removed, manager.INDEX_HTML)
+
 
 class WebErrorSanitizeTest(unittest.TestCase):
     def _handler(self):

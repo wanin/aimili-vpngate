@@ -8193,29 +8193,6 @@ function formatUptime(sec) {
   return `${sec} 秒`;
 }
 
-function formatHeartbeat(hb) {
-  if (!hb) return "-";
-  const cycle = hb.check_interval_seconds ? ` · 巡检周期 ${hb.check_interval_seconds} 秒` : "";
-  const online = ` · 在线 ${Number(hb.online) || 0} 连接`;
-  if (!hb.last_at) return `等待首次心跳${cycle}${online}`;
-  const t = new Date(hb.last_at * 1000).toLocaleTimeString("zh-CN", {hour12: false});
-  return `${t}（${hb.age_seconds} 秒前）${cycle}${online}`;
-}
-
-function formatNic(nic) {
-  if (!nic) return "-";
-  const part = dev => {
-    if (!dev || !dev.name) return "";
-    const bits = [dev.name];
-    if (dev.ip) bits.push(dev.ip);
-    if (dev.mtu) bits.push(`MTU ${dev.mtu}`);
-    if (dev.state) bits.push(dev.state);
-    return bits.join(" ");
-  };
-  const tunnel = part(nic.tunnel), uplink = part(nic.uplink);
-  return [tunnel ? `隧道 ${tunnel}` : "", uplink ? `出口 ${uplink}` : ""].filter(Boolean).join(" · ") || "-";
-}
-
 function renderGatewayServices(services) {
   const container = $("gateway_services_list");
   if (!container) return;
@@ -8225,22 +8202,13 @@ function renderGatewayServices(services) {
     const statusText = s.status === "running" ? "正在运行" : "已停止";
     const badgeClass = s.status === "running" ? "available" : "unavailable";
     const statusPulse = s.status === "running" ? '<span class="badge-pulse"></span>' : '';
-    const heartbeat = s.heartbeat || null;
-    const nic = s.nic || null;
-
     html += `
       <div style="background: rgba(255, 255, 255, 0.02); border: 1px solid var(--border-color); border-radius: 10px; padding: 12px 16px; display: flex; flex-direction: column; gap: 6px;">
         <div style="display: flex; justify-content: space-between; align-items: center;">
           <strong style="font-size: 14px; color: var(--text-primary);">${esc(s.name)}</strong>
           <span class="badge ${badgeClass}">${statusPulse}${statusText}</span>
         </div>
-        <div style="font-size: 12px; color: var(--text-secondary);">${esc(s.details || "-")}</div>
-        ${(heartbeat || nic) ? `
-          <div style="font-size: 12px; color: var(--text-secondary); display: flex; flex-direction: column; gap: 3px;">
-            ${heartbeat ? `<span>心跳：${esc(formatHeartbeat(heartbeat))}</span>` : ''}
-            ${nic ? `<span>网卡：${esc(formatNic(nic))}</span>` : ''}
-          </div>
-        ` : ''}
+        <div style="font-size: 12px; color: var(--text-secondary); line-height: 1.6; word-break: break-word;">${esc(s.details || "-")}</div>
         ${s.error ? `
           <div style="font-size: 12px; color: var(--danger); background: rgba(244,63,94,0.08); border: 1px solid rgba(244,63,94,0.15); border-radius: 6px; padding: 6px 10px; margin-top: 4px; line-height: 1.4;">
             ⚠️ 诊断原因: ${esc(s.error)}
@@ -9010,27 +8978,22 @@ class Handler(BaseHTTPRequestHandler):
                     except Exception:
                         pass
             primary_state = get_state()
-            primary_parts = [
-                f"监听: {LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}",
-                "网卡 tun0",
-            ]
-            primary_node = str(primary_state.get("active_openvpn_node_id") or "").strip()
-            if primary_node:
-                primary_parts.append(f"节点 {primary_node}")
+            primary_hb = _channel_heartbeat(LOCAL_PROXY_PORT, True)
+            primary_parts = [f"监听: {LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}", "网卡 tun0"]
             primary_ip = str(primary_state.get("proxy_ip") or "").strip()
             if primary_state.get("proxy_ok") and primary_ip not in ("", "-"):
                 primary_parts.append(f"出口 {primary_ip}")
-            primary_latency = parse_int(primary_state.get("proxy_latency_ms"))
-            if primary_latency > 0:
-                primary_parts.append(f"延迟 {primary_latency} ms")
+            if primary_hb["last_at"]:
+                primary_parts.append(
+                    f"上次心跳 {time.strftime('%H:%M:%S', time.localtime(primary_hb['last_at']))}"
+                )
+            primary_parts.append("主进程运行中" if proxy_ok else "主进程未就绪")
             proxy_gateway_status = {
                 "name": "本地代理网关",
                 "status": "running" if proxy_ok else "stopped",
                 "details": " · ".join(primary_parts),
                 "error": proxy_err,
                 "channel": 0,
-                "heartbeat": _channel_heartbeat(LOCAL_PROXY_PORT, True),
-                "nic": _channel_nic("tun0"),
             }
             ovpn_ok = active_openvpn_running()
             ovpn_err = ""
@@ -9111,10 +9074,6 @@ class Handler(BaseHTTPRequestHandler):
                     "details": " · ".join(details_parts),
                     "error": channel_err,
                     "channel": extra_index,
-                    "heartbeat": _channel_heartbeat(
-                        channel_port, False, float(chan_snapshot.get("last_healthy_at") or 0.0) if chan_snapshot else 0.0
-                    ),
-                    "nic": _channel_nic(str(chan_snapshot.get("dev") or f"tun{extra_index}") if chan_snapshot else f"tun{extra_index}"),
                 })
             now = time.time()
             server_uptime = now - server_start_time

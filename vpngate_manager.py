@@ -4302,13 +4302,15 @@ INDEX_HTML = r"""<!doctype html>
     .channel-picker-meta { color: #8fa0b8; font-size: 12px; font-variant-numeric: tabular-nums; }
     .channel-picker-empty { margin: 0; color: #b0bfd2; font-size: 13px; }
     .proxy-probe-list { display: grid; gap: 8px; margin-bottom: 12px; }
-    .proxy-probe-row { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; padding: 12px; border-radius: 8px; background: rgba(0, 0, 0, 0.2); font-size: 13px; color: var(--text-secondary); }
+    .proxy-probe-row { display: grid; grid-template-columns: minmax(0, 1.5fr) 92px minmax(0, 1.4fr) 110px; align-items: center; gap: 12px; padding: 12px; border-radius: 8px; background: rgba(0, 0, 0, 0.2); font-size: 13px; color: var(--text-secondary); }
     .proxy-probe-row[data-tone="busy"] { box-shadow: inset 0 0 0 1px rgba(245, 158, 11, 0.35); }
-    .proxy-probe-name { display: inline-flex; align-items: center; gap: 4px; }
-    .proxy-probe-ip { font-weight: 600; color: var(--text-primary); font-variant-numeric: tabular-nums; }
-    .proxy-probe-side { font-size: 13px; color: var(--text-secondary); text-align: right; }
+    .proxy-probe-name { display: inline-flex; align-items: center; min-width: 0; }
+    .proxy-probe-name > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .proxy-probe-badge { justify-self: start; }
+    .proxy-probe-ipblock { display: inline-flex; align-items: baseline; gap: 4px; min-width: 0; }
+    .proxy-probe-ip { font-weight: 600; color: var(--text-primary); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
     .proxy-probe-row[data-tone="bad"] .proxy-probe-ip { color: var(--text-primary); }
-    .proxy-probe-latency { margin-left: 6px; color: var(--text-secondary); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+    .proxy-probe-latency { justify-self: end; text-align: right; color: var(--text-secondary); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
     .proxy-probe-latency[data-tone="good"] { color: #47d4a3; }
     .proxy-probe-latency[data-tone="fair"] { color: #f3bb62; }
     .proxy-probe-latency[data-tone="poor"] { color: #fa8395; }
@@ -7698,31 +7700,32 @@ function renderProxyProbeChannels(probeResults, pending) {
     row.className = "proxy-probe-row";
     row.dataset.tone = item.tone;
 
-    const left = document.createElement("div");
-    left.className = "proxy-probe-name";
+    const nameCell = document.createElement("div");
+    nameCell.className = "proxy-probe-name";
     const label = document.createElement("span");
     label.textContent = item.name;
-    const badge = document.createElement("span");
-    badge.className = "badge " + (item.tone === "ok" ? "available" : (item.tone === "bad" ? "unavailable" : "not_checked"));
-    badge.style.marginLeft = "4px";
-    badge.textContent = item.badge;
-    left.append(label, badge);
+    nameCell.append(label);
 
-    const right = document.createElement("div");
-    right.className = "proxy-probe-side";
+    const badge = document.createElement("span");
+    badge.className = "proxy-probe-badge badge " + (item.tone === "ok" ? "available" : (item.tone === "bad" ? "unavailable" : "not_checked"));
+    badge.textContent = item.badge;
+
+    const ipBlock = document.createElement("div");
+    ipBlock.className = "proxy-probe-ipblock";
     const ipLabel = document.createElement("span");
     ipLabel.textContent = "出口 IP: ";
     const ip = document.createElement("span");
     ip.className = "proxy-probe-ip mono";
     ip.textContent = item.ip;
+    ipBlock.append(ipLabel, ip);
+
     const latency = document.createElement("span");
     latency.className = "proxy-probe-latency";
     latency.textContent = item.latency;
     if (item.latencyTone) latency.dataset.tone = item.latencyTone;
     if (item.tone === "bad") latency.title = item.latency || "";
-    right.append(ipLabel, ip, latency);
 
-    row.append(left, right);
+    row.append(nameCell, badge, ipBlock, latency);
     box.appendChild(row);
   });
 }

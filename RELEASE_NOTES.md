@@ -1,3 +1,36 @@
+# AimiliVPN V2.3.2 安全巡检整改
+
+按 2026-12-09 只读安全巡检结论逐条整改，全部为面板侧加固，不改动通道与代理行为。
+
+## 登录与鉴权
+
+- **限速窗口内不再执行 PBKDF2**：登录失败触发限速后，后续请求在口令校验前直接返回 429 并带 `Retry-After`，不再白烧 600,000 次迭代。代价是限速期内正确密码也要等窗口结束。
+- **登录校验并发槽**：同时执行的 PBKDF2 校验上限为 `UI_LOGIN_PBKDF2_SLOTS`（默认 4），槽位耗尽直接 429，避免并发登录把 CPU 打满。
+- **会话 token 摘要落盘**：`ui_sessions.json` 的键改为浏览器 token 的 SHA-256，文件泄露无法直接复用会话。升级后旧版本的明文会话键会被丢弃，管理员需重新登录一次。
+
+## 敏感操作二次确认
+
+- 修改账号 / 密码 / 端口 / 安全后缀、以及面板在线升级，除「最近 10 分钟登录过」外还必须提交当前管理密码（前端已加输入框）。
+- 关闭开关 `UI_SENSITIVE_REAUTH=0` 可退回旧行为；首次初始化尚未设置密码时不做二次确认。
+
+## 浏览器安全头
+
+- 新增 `Content-Security-Policy`（`default-src 'self'`、`object-src 'none'`、`frame-ancestors 'none'`、`form-action 'self'`，脚本与样式因内联暂用 `'unsafe-inline'`）。
+- 新增 `Permissions-Policy`（摄像头 / 麦克风 / 地理位置等全部禁用）、`Cross-Origin-Opener-Policy: same-origin`、`Cross-Origin-Resource-Policy: same-origin`。
+
+## 状态与部署一致性
+
+- `/api/nodes` 每次按真实黑名单列表重算 `blacklisted_nodes`，修复自动拉黑到期后计数残留。
+- 连接被取消时显式把状态文案改为「连接已取消」，不再保留「正在建立连接」之类的旧描述。
+- `compose.yaml` 默认镜像标签由 `2.1` 改为 `2.3.2`；README 中「不提供在线检查更新入口」「通道口令明文可见」两处过期描述同步修正。
+
+## 兼容性
+
+- 未设置 `UI_SENSITIVE_REAUTH`、`UI_LOGIN_PBKDF2_SLOTS` 时使用默认值；通道、代理端口、节点数据格式均未变更。
+- 升级本版需重新登录一次（旧明文会话键失效）。
+
+---
+
 # AimiliVPN V2.3.1 安全加固 · 通道流量统计
 
 ## 安全加固

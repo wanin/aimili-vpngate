@@ -1,6 +1,6 @@
 services:
   aimilivpn:
-    image: ghcr.io/wanin/aimili-vpngate:2.1
+    image: ghcr.io/wanin/aimili-vpngate:2.3.2
     build:
       context: .
       args:

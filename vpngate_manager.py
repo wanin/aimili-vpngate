@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import csv
 import gzip
+import hashlib
 import ipaddress
 import json
 import os
@@ -384,10 +385,15 @@ background_refill_thread: threading.Thread | None = None
 # Expiration and the credentials in effect at login. External changes by ml
 # invalidate existing sessions just as changes made through the Web UI do.
 active_sessions: dict[str, tuple[float, str, str]] = {}
-# 只记失败。锁定期内输入正确密码依然放行，避免把真正的管理员挡在门外。
+# 只记失败。限速窗口内直接拒绝，不再执行高成本口令校验。
 MAX_LOGIN_FAILURES = 10
 MAX_LOGIN_FAILURES_GLOBAL = 30
 LOGIN_WINDOW_SECONDS = 60.0
+# 同时在跑的 PBKDF2 校验数量上限：超出直接 429，避免并发登录把 CPU 拉满。
+LOGIN_PBKDF2_SLOTS = env_int("UI_LOGIN_PBKDF2_SLOTS", 4, 1, 64)
+login_pbkdf2_slots = threading.BoundedSemaphore(LOGIN_PBKDF2_SLOTS)
+# 敏感操作（改凭据 / 在线升级）额外要求重新输入当前密码。
+SENSITIVE_REAUTH_ENABLED = os.environ.get("UI_SENSITIVE_REAUTH", "1").strip().lower() not in {"0", "false", "no", "off"}
 login_global_failures: deque[float] = deque()
 active_openvpn_process: subprocess.Popen[str] | None = None
 pending_openvpn_process: subprocess.Popen[str] | None = None
@@ -454,11 +460,19 @@ UI_SESSIONS_NAME = "ui_sessions.json"
 def ui_sessions_path() -> Path:
     return DATA_DIR / UI_SESSIONS_NAME
 
+def session_key(token: str) -> str:
+    """会话在内存与落盘文件里一律用 token 的 SHA-256 作键。
+
+    浏览器持有原 token，服务端只保存摘要：ui_sessions.json 泄露也无法直接复用会话。
+    """
+    return hashlib.sha256(token.encode("utf-8", "surrogatepass")).hexdigest()
+
 def save_sessions() -> None:
     """把会话落盘，重启（升级/改端口/建服务）后管理员不会被踢下线。"""
     try:
         with lock:
-            payload = {token: [exp, user, pwd] for token, (exp, user, pwd) in active_sessions.items()}
+            # active_sessions 的键本身就是 token 摘要，直接落盘即可
+            payload = {key: [exp, user, pwd] for key, (exp, user, pwd) in active_sessions.items()}
         DATA_DIR.mkdir(exist_ok=True, parents=True)
         target = ui_sessions_path()
         fd, name = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
@@ -494,7 +508,11 @@ def load_sessions() -> int:
     now = time.time()
     restored: dict[str, tuple[float, str, str]] = {}
     for token, item in raw.items():
-        if not isinstance(token, str) or not isinstance(item, list) or len(item) != 3:
+        # 老版本把明文 token 直接落盘：长度/字符集不像 SHA-256 摘要的一律丢弃，
+        # 升级后所有旧会话失效一次，重新登录即可。
+        if not isinstance(token, str) or len(token) != 64 or not re.fullmatch(r"[0-9a-f]{64}", token):
+            continue
+        if not isinstance(item, list) or len(item) != 3:
             continue
         exp, user, pwd = item
         try:
@@ -3640,6 +3658,8 @@ def connect_node(node_id: str, *, automatic: bool = False) -> str:
     except ConnectionCancelled:
         if stopped_existing:
             stop_active_openvpn()
+        # 取消不是故障：状态文案回到中性，避免残留「正在建立连接」之类的旧描述
+        set_state(is_connecting=False, pending_node_id="", active_node_latency="无活动连接", last_check_message="连接已取消")
         raise
     except Exception as exc:
         if stopped_existing or (active_openvpn_node_id == node_id and not active_openvpn_running()):
@@ -5048,8 +5068,13 @@ INDEX_HTML = r"""<!doctype html>
         </div>
         
         <div class="form-group" style="margin-bottom: 12px;">
-          <label class="form-label" for="cred_password">安全密码</label>
-          <input type="password" id="cred_password" class="input-field" placeholder="留空则保留当前密码">
+          <label class="form-label" for="cred_current_password">当前密码（确认身份）</label>
+          <input type="password" id="cred_current_password" class="input-field" autocomplete="current-password" placeholder="修改安全设置需重新输入当前密码">
+        </div>
+
+        <div class="form-group" style="margin-bottom: 12px;">
+          <label class="form-label" for="cred_password">新安全密码</label>
+          <input type="password" id="cred_password" class="input-field" autocomplete="new-password" placeholder="留空则保留当前密码">
         </div>
 
         <div class="form-group" style="margin-bottom: 12px;">
@@ -5256,6 +5281,10 @@ INDEX_HTML = r"""<!doctype html>
     <div class="modal-content" tabindex="-1">
       <div class="dialog-head"><h3 id="about_title">版本更新</h3><button type="button" class="dialog-close" aria-label="关闭" onclick="hideModal('about_modal')"><svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.5"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" /></svg></button></div>
       <div class="version-current"><strong id="current_version_label">AimiliVPN</strong><div id="deployment_mode_label" class="version-current-meta"></div></div>
+      <div class="form-group" id="update_password_group" style="margin: 12px 0; display: none;">
+        <label class="form-label" for="update_password">当前管理密码（升级前确认）</label>
+        <input type="password" id="update_password" class="input-field" autocomplete="current-password" placeholder="重新输入当前管理密码">
+      </div>
       <div class="about-actions">
         <button type="button" id="btn_check_update" class="about-link-btn">检查更新</button>
         <button type="button" id="btn_apply_update" class="about-link-btn primary" hidden>立即升级</button>
@@ -6805,6 +6834,12 @@ function setUpdateStatus(message, kind) {
 function showApplyButton(visible) {
   const btn = $("btn_apply_update");
   if (btn) btn.hidden = !visible;
+  const group = $("update_password_group");
+  if (group) group.style.display = visible ? "block" : "none";
+  if (!visible) {
+    const input = $("update_password");
+    if (input) input.value = "";
+  }
 }
 
 function stopUpdatePolling() {
@@ -6848,6 +6883,13 @@ function renderUpdateProgress(status) {
 
 async function applyUpdate() {
   if (!pendingUpdateVersion) return;
+  const passwordInput = $("update_password");
+  const currentPassword = passwordInput ? passwordInput.value : "";
+  if (!currentPassword) {
+    setUpdateStatus("请先输入当前管理密码再升级。", "error");
+    if (passwordInput) passwordInput.focus();
+    return;
+  }
   if (!window.confirm(`确认升级到 V${pendingUpdateVersion}？升级期间面板会短暂断开，账号、通道配置与节点数据不受影响。`)) return;
   const applyBtn = $("btn_apply_update");
   const checkBtn = $("btn_check_update");
@@ -6858,7 +6900,7 @@ async function applyUpdate() {
     const response = await fetchWithTimeout("./api/apply_update", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ version: pendingUpdateVersion })
+      body: JSON.stringify({ version: pendingUpdateVersion, current_password: currentPassword })
     }, 20000);
     const result = await readJsonResponse(response, "启动升级失败");
     if (!result.ok) throw new Error(result.error || "启动升级失败");
@@ -7750,6 +7792,7 @@ function openCredentialsModal() {
   $("credentials_form").reset();
   if (state) {
     $("cred_username").value = state.username || "";
+    $("cred_current_password").value = "";
     $("cred_password").value = "";
     $("cred_port").value = state.port || 8787;
     $("cred_suffix").value = state.secret_path || "";
@@ -7772,8 +7815,15 @@ async function saveCredentials(e) {
   
   const username = $("cred_username").value.trim();
   const password = $("cred_password").value;
+  const currentPassword = $("cred_current_password").value;
   const port = parseInt($("cred_port").value);
   const suffix = $("cred_suffix").value.trim();
+  
+  if (state && state.password_set && !currentPassword) {
+    errorDivEl.textContent = "修改安全设置需要重新输入当前管理密码";
+    errorDivEl.style.display = "block";
+    return;
+  }
   
   if (!username || (!password && !(state && state.password_set))) {
     errorDivEl.textContent = "用户名不能为空；首次设置时密码不能为空";
@@ -7809,6 +7859,7 @@ async function saveCredentials(e) {
       body: JSON.stringify({
         username: username,
         password: password,
+        current_password: currentPassword,
         port: port,
         secret_path: suffix
       })
@@ -8607,17 +8658,63 @@ class Handler(BaseHTTPRequestHandler):
         log_to_json("ERROR", "Web", f"未处理的后台异常: {type(exc).__name__}: {exc}")
         return "服务器内部错误，请查看后台日志"
 
+    # 面板是单页内联脚本，暂时只能给到 'unsafe-inline'；其余按最小可用放行。
+    CONTENT_SECURITY_POLICY = (
+        "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; "
+        "form-action 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+        "script-src 'self' 'unsafe-inline'; connect-src 'self'; font-src 'self'; manifest-src 'self'"
+    )
+    PERMISSIONS_POLICY = (
+        "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), "
+        "microphone=(), payment=(), usb=(), serial=(), midi=()"
+    )
+
     def send_response(self, code, message=None):
         super().send_response(code, message)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", self.CONTENT_SECURITY_POLICY)
+        self.send_header("Permissions-Policy", self.PERMISSIONS_POLICY)
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         if self.uses_https():
             self.send_header("Strict-Transport-Security", "max-age=31536000")
 
     def get_secret_path(self) -> str:
         ui_cfg = load_ui_config()
         return ui_cfg["secret_path"]
+
+    def require_current_password(self, payload: dict[str, Any]) -> bool:
+        """敏感操作二次确认：校验请求体里的当前管理密码。
+
+        返回 False 表示已经写好拒绝响应，调用方直接 return。
+        """
+        if not SENSITIVE_REAUTH_ENABLED:
+            return True
+        ui_cfg = load_ui_config()
+        if not ui_cfg.get("password_hash"):
+            return True  # 首次初始化、还没设密码时不做二次确认
+        supplied = str(payload.get("current_password") or "")
+        if not supplied:
+            self.send_json({"ok": False, "error": "该操作需要重新输入当前管理密码"}, HTTPStatus.FORBIDDEN)
+            return False
+        if not login_pbkdf2_slots.acquire(blocking=False):
+            self.send_json(
+                {"ok": False, "error": "口令校验繁忙，请稍后重试"},
+                HTTPStatus.TOO_MANY_REQUESTS,
+                {"Retry-After": "5"},
+            )
+            return False
+        try:
+            matched = auth_store.verify_password(ui_cfg, supplied)
+        finally:
+            login_pbkdf2_slots.release()
+        if not matched:
+            log_to_json("WARNING", "Web", "敏感操作二次校验失败：当前密码不正确")
+            self.send_json({"ok": False, "error": "当前管理密码不正确"}, HTTPStatus.FORBIDDEN)
+            return False
+        return True
 
     def is_authorized(self, recent: bool = False) -> bool:
         ui_cfg = load_ui_config()
@@ -8641,13 +8738,13 @@ class Handler(BaseHTTPRequestHandler):
             
         purge_expired_sessions()
         with lock:
-            session = active_sessions.get(session_token)
+            session = active_sessions.get(session_key(session_token))
             if session is None:
                 return False
             exp_time, username, password_hash = session
             config = load_ui_config()
             if (username, password_hash) != (config.get("username"), config.get("password_hash")):
-                active_sessions.pop(session_token, None)
+                active_sessions.pop(session_key(session_token), None)
                 return False
             now = time.time()
             return exp_time > now and (not recent or now - (exp_time - UI_SESSION_TTL_SECONDS) < 600)
@@ -8783,6 +8880,8 @@ class Handler(BaseHTTPRequestHandler):
                 stripped["handshake_ms"], stripped["handshake_at"] = handshake_for_node(n)
                 stripped_nodes.append(stripped)
             connection_state["valid_nodes"] = sum(n.get("probe_status") == "available" for n in nodes)
+            # 拉黑到期、手动解除都不经过 fetch_candidates，这里按真实列表重算，避免计数残留
+            connection_state["blacklisted_nodes"] = len(load_blacklist())
             self.send_json({"nodes": stripped_nodes, "state": connection_state, "revision": revision})
         elif effective_path == "/api/check_update":
             result = update_check.check_latest_release(GITHUB_REPOSITORY, APP_VERSION)
@@ -9025,18 +9124,35 @@ class Handler(BaseHTTPRequestHandler):
                 ui_cfg = load_ui_config()
                 expected_uname = ui_cfg.get("username", "admin")
                 
-                password_matches = auth_store.verify_password(ui_cfg, input_pwd)
+                if retry_after:
+                    # 限速窗口内：不再执行 PBKDF2，也不再计数，直接告知多久后重试
+                    self.send_json(
+                        {"ok": False, "error": f"登录失败次数过多，请 {retry_after} 秒后再试"},
+                        HTTPStatus.TOO_MANY_REQUESTS,
+                        {"Retry-After": str(retry_after)},
+                    )
+                    return
+                if not login_pbkdf2_slots.acquire(blocking=False):
+                    # 并发槽耗尽：宁可拒绝也不排队堆 CPU
+                    log_to_json("WARNING", "Web", f"登录校验并发已满，已拒绝来源 {address}")
+                    self.send_json(
+                        {"ok": False, "error": "登录请求过于频繁，请稍后重试"},
+                        HTTPStatus.TOO_MANY_REQUESTS,
+                        {"Retry-After": "5"},
+                    )
+                    return
+                try:
+                    password_matches = auth_store.verify_password(ui_cfg, input_pwd)
+                finally:
+                    login_pbkdf2_slots.release()
                 username_matches = secrets.compare_digest(input_uname.encode(), str(expected_uname).encode())
                 if password_matches and username_matches:
-                    # 凭据正确就放行：限速只针对猜错密码的请求，不会把管理员锁在门外
                     token = uuid.uuid4().hex
                     purge_expired_sessions()
                     clear_login_failures(address)
                     with lock:
-                        active_sessions[token] = (time.time() + UI_SESSION_TTL_SECONDS, expected_uname, ui_cfg["password_hash"])
+                        active_sessions[session_key(token)] = (time.time() + UI_SESSION_TTL_SECONDS, expected_uname, ui_cfg["password_hash"])
                     save_sessions()
-                    if retry_after:
-                        log_to_json("WARNING", "Web", f"来源 {address} 处于登录限速期，但凭据正确，已放行")
                     try:
                         (DATA_DIR / "ui_bootstrap.json").unlink(missing_ok=True)
                     except OSError:
@@ -9052,13 +9168,6 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header("Set-Cookie", f"session={token}; Path={cookie_path}; HttpOnly; SameSite=Strict; Max-Age={UI_SESSION_TTL_SECONDS}{secure}")
                     self.end_headers()
                     self.wfile.write(body)
-                elif retry_after:
-                    # 已经在限速窗口内：不再校验，也不再计数，直接告知多久后重试
-                    self.send_json(
-                        {"ok": False, "error": f"登录失败次数过多，请 {retry_after} 秒后再试"},
-                        HTTPStatus.TOO_MANY_REQUESTS,
-                        {"Retry-After": str(retry_after)},
-                    )
                 else:
                     failures = record_login_failure(address)
                     if failures >= MAX_LOGIN_FAILURES:
@@ -9090,7 +9199,7 @@ class Handler(BaseHTTPRequestHandler):
                 session_token = cookies.get("session")
                 if session_token:
                     with lock:
-                        active_sessions.pop(session_token, None)
+                        active_sessions.pop(session_key(session_token), None)
                     save_sessions()
                 secret_path = self.get_secret_path()
                 cookie_path = f"/{secret_path}/" if secret_path else "/"
@@ -9125,6 +9234,8 @@ class Handler(BaseHTTPRequestHandler):
                 payload = self.read_json_body()
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                return
+            if not self.require_current_password(payload):
                 return
             expected = str(payload.get("version") or "").strip().lstrip("vV")
             target = update_check.version_tuple(expected)
@@ -9163,6 +9274,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             try:
                 payload = self.read_json_body()
+                if not self.require_current_password(payload):
+                    return
                 new_username = str(payload.get("username") or "").strip()
                 new_password = str(payload.get("password") or "")
                 new_port = payload.get("port")

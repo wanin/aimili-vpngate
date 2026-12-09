@@ -1413,7 +1413,7 @@ class ManagerLogicTests(unittest.TestCase):
     def test_dashboard_update_wakes_and_switches_only_completed_rows_during_scan(self) -> None:
         rows = self.write_nodes(2)
         cfg = manager.load_ui_config()
-        manager.active_sessions["browser"] = (time.time() + 60, cfg["username"], cfg["password_hash"])
+        manager.active_sessions[manager.session_key("browser")] = (time.time() + 60, cfg["username"], cfg["password_hash"])
         with manager.DualStackHTTPServer(("127.0.0.1", 0), manager.Handler) as server:
             runner = threading.Thread(target=server.serve_forever, daemon=True)
             runner.start()
@@ -1521,7 +1521,7 @@ class ManagerLogicTests(unittest.TestCase):
         self.assertTrue(stored["password_hash"].startswith("pbkdf2-sha256$"))
         self.assertFalse((manager.DATA_DIR / "ui_bootstrap.json").exists())
 
-    def test_login_lockout_never_blocks_correct_password(self) -> None:
+    def test_login_lockout_skips_password_hashing(self) -> None:
         auth_path = manager.DATA_DIR / "ui_auth.json"
         cfg = manager.load_ui_config()
         manager.auth_store.set_password(cfg, "Audit-Pass-42")
@@ -1547,13 +1547,19 @@ class ManagerLogicTests(unittest.TestCase):
                 self.assertEqual([403] * (manager.MAX_LOGIN_FAILURES - 1) + [429], statuses)
                 self.assertTrue(manager.login_attempts)
 
-                conn.request("POST", path, wrong, headers)
-                blocked = conn.getresponse()
-                self.assertEqual(429, blocked.status)
-                self.assertIsNotNone(blocked.getheader("Retry-After"))
-                blocked.read()
+                # 限速窗口内：连正确密码也直接 429，且完全不再调用 PBKDF2
+                with mock.patch.object(manager.auth_store, "verify_password", wraps=manager.auth_store.verify_password) as verify_mock:
+                    conn.request("POST", path, right, headers)
+                    blocked = conn.getresponse()
+                    self.assertEqual(429, blocked.status)
+                    self.assertIsNotNone(blocked.getheader("Retry-After"))
+                    blocked.read()
+                    verify_mock.assert_not_called()
 
-                # 锁定窗口内输入正确密码依然可以登录，管理员不会被锁在门外
+                # 失败窗口过去后，正确密码照常可以登录
+                with manager.lock:
+                    manager.login_attempts.clear()
+                    manager.login_global_failures.clear()
                 conn.request("POST", path, right, headers)
                 allowed = conn.getresponse()
                 self.assertEqual(200, allowed.status)
@@ -1569,17 +1575,23 @@ class ManagerLogicTests(unittest.TestCase):
         cfg = manager.load_ui_config()
         manager.auth_store.set_password(cfg, "Audit-Pass-42")
         manager.write_json(manager.DATA_DIR / "ui_auth.json", cfg)
-        manager.active_sessions["keep"] = (time.time() + 3600, cfg["username"], cfg["password_hash"])
-        manager.active_sessions["stale"] = (time.time() - 10, cfg["username"], cfg["password_hash"])
+        keep_token = "keep-token-in-browser"
+        stale_token = "stale-token-in-browser"
+        manager.active_sessions[manager.session_key(keep_token)] = (time.time() + 3600, cfg["username"], cfg["password_hash"])
+        manager.active_sessions[manager.session_key(stale_token)] = (time.time() - 10, cfg["username"], cfg["password_hash"])
         manager.save_sessions()
         stored_path = manager.DATA_DIR / "ui_sessions.json"
         self.assertTrue(stored_path.exists())
+        # 落盘的键必须是摘要：文件泄露也不能直接拿去冒充会话
+        stored_keys = set(json.loads(stored_path.read_text(encoding="utf-8")))
+        self.assertIn(manager.session_key(keep_token), stored_keys)
+        self.assertNotIn(keep_token, stored_keys)
 
         manager.active_sessions.clear()
         restored = manager.load_sessions()
         self.assertEqual(1, restored)
-        self.assertIn("keep", manager.active_sessions)
-        self.assertNotIn("stale", manager.active_sessions)
+        self.assertIn(manager.session_key(keep_token), manager.active_sessions)
+        self.assertNotIn(manager.session_key(stale_token), manager.active_sessions)
 
         # 改过密码后，旧会话不能再被恢复
         changed = manager.load_ui_config()
@@ -1646,12 +1658,21 @@ class ManagerLogicTests(unittest.TestCase):
                 cookie = response.getheader("Set-Cookie").split(";", 1)[0]
                 path = f"/{cfg['secret_path']}/api/apply_update"
                 with mock.patch.object(manager, "start_web_update") as start_mock:
-                    for payload in ({"version": ""}, {"version": "not-a-version"}):
+                    # 没有当前密码、或密码不对，一律 403，升级不会被启动
+                    for payload in ({"version": "9.9.9"}, {"version": "9.9.9", "current_password": "wrong"}):
+                        conn.request("POST", path, json.dumps(payload), {"Content-Type": "application/json", "Cookie": cookie})
+                        response = conn.getresponse()
+                        response.read()
+                        self.assertEqual(403, response.status, payload)
+                    for payload in (
+                        {"version": "", "current_password": "Audit-Pass-42"},
+                        {"version": "not-a-version", "current_password": "Audit-Pass-42"},
+                    ):
                         conn.request("POST", path, json.dumps(payload), {"Content-Type": "application/json", "Cookie": cookie})
                         response = conn.getresponse()
                         response.read()
                         self.assertEqual(400, response.status, payload)
-                    conn.request("POST", path, json.dumps({"version": "0.0.1"}), {"Content-Type": "application/json", "Cookie": cookie})
+                    conn.request("POST", path, json.dumps({"version": "0.0.1", "current_password": "Audit-Pass-42"}), {"Content-Type": "application/json", "Cookie": cookie})
                     response = conn.getresponse()
                     response.read()
                     self.assertEqual(409, response.status)
@@ -2118,7 +2139,88 @@ class ChannelProfileTests(unittest.TestCase):
         manager.write_json(manager.BLACKLIST_FILE, bl)
         self.assertNotIn("KR_5.6.7.8_995_udp", manager.load_blacklist())
 
-    def test_clear_blacklist_removes_all(self) -> None:
+    def test_update_credentials_requires_current_password(self) -> None:
+        cfg = manager.load_ui_config()
+        manager.auth_store.set_password(cfg, "Audit-Pass-42")
+        manager.write_json(manager.DATA_DIR / "ui_auth.json", cfg)
+        with manager.DualStackHTTPServer(("127.0.0.1", 0), manager.Handler) as server:
+            port = server.server_address[1]
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=6)
+            try:
+                data = json.dumps({"username": cfg["username"], "password": "Audit-Pass-42"})
+                conn.request("POST", f"/{cfg['secret_path']}/api/login", data, {"Content-Type": "application/json"})
+                response = conn.getresponse()
+                response.read()
+                cookie = response.getheader("Set-Cookie").split(";", 1)[0]
+                path = f"/{cfg['secret_path']}/api/update_credentials"
+                payload = {"username": cfg["username"], "port": cfg["port"], "secret_path": cfg["secret_path"]}
+                headers = {"Content-Type": "application/json", "Cookie": cookie}
+                for body in (payload, {**payload, "current_password": "wrong"}):
+                    conn.request("POST", path, json.dumps(body), headers)
+                    response = conn.getresponse()
+                    response.read()
+                    self.assertEqual(403, response.status, body)
+                # 被拒绝的请求不能改动任何凭据
+                self.assertTrue(manager.auth_store.verify_password(manager.load_ui_config(), "Audit-Pass-42"))
+            finally:
+                conn.close()
+                server.shutdown()
+                worker.join(2)
+
+    def test_security_headers_cover_csp_and_permissions_policy(self) -> None:
+        with manager.DualStackHTTPServer(("127.0.0.1", 0), manager.Handler) as server:
+            port = server.server_address[1]
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+            try:
+                cfg = manager.load_ui_config()
+                conn.request("GET", f"/{cfg['secret_path']}/")
+                response = conn.getresponse()
+                response.read()
+                csp = response.getheader("Content-Security-Policy")
+                self.assertTrue(csp)
+                self.assertIn("default-src 'self'", csp)
+                self.assertIn("frame-ancestors 'none'", csp)
+                self.assertIn("object-src 'none'", csp)
+                self.assertIn("camera=()", response.getheader("Permissions-Policy"))
+                self.assertEqual("same-origin", response.getheader("Cross-Origin-Opener-Policy"))
+                self.assertEqual("same-origin", response.getheader("Cross-Origin-Resource-Policy"))
+            finally:
+                conn.close()
+                server.shutdown()
+                worker.join(2)
+
+    def test_nodes_api_recomputes_blacklisted_count(self) -> None:
+        cfg = manager.load_ui_config()
+        manager.auth_store.set_password(cfg, "Audit-Pass-42")
+        manager.write_json(manager.DATA_DIR / "ui_auth.json", cfg)
+        manager.write_json(manager.NODES_FILE, [{"id": "node-0", "ip": "192.0.2.1", "remote_port": 1194, "probe_status": "available", "active": False}])
+        manager.clear_blacklist()
+        manager.set_state(blacklisted_nodes=7)  # 故意留一个过期计数
+        with manager.DualStackHTTPServer(("127.0.0.1", 0), manager.Handler) as server:
+            port = server.server_address[1]
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+            try:
+                data = json.dumps({"username": cfg["username"], "password": "Audit-Pass-42"})
+                conn.request("POST", f"/{cfg['secret_path']}/api/login", data, {"Content-Type": "application/json"})
+                response = conn.getresponse()
+                response.read()
+                cookie = response.getheader("Set-Cookie").split(";", 1)[0]
+                conn.request("GET", f"/{cfg['secret_path']}/api/nodes", headers={"Cookie": cookie})
+                response = conn.getresponse()
+                body = json.loads(response.read().decode("utf-8"))
+                self.assertEqual(0, body["state"]["blacklisted_nodes"])
+            finally:
+                conn.close()
+                server.shutdown()
+                worker.join(2)
+
+    def test_metric_alerts_use_relative_timestamps(self) -> None:
         manager.mark_blacklisted({"id": "A_1.1.1.1_tcp", "ip": "1.1.1.1"}, "手动拉黑", manual=True)
         manager.mark_blacklisted({"id": "B_2.2.2.2_tcp", "ip": "2.2.2.2"}, "失败", manual=False)
         self.assertEqual(2, len(manager.load_blacklist()))

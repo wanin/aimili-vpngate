@@ -9009,10 +9009,24 @@ class Handler(BaseHTTPRequestHandler):
                         s.close()
                     except Exception:
                         pass
+            primary_state = get_state()
+            primary_parts = [
+                f"监听: {LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}",
+                "网卡 tun0",
+            ]
+            primary_node = str(primary_state.get("active_openvpn_node_id") or "").strip()
+            if primary_node:
+                primary_parts.append(f"节点 {primary_node}")
+            primary_ip = str(primary_state.get("proxy_ip") or "").strip()
+            if primary_state.get("proxy_ok") and primary_ip not in ("", "-"):
+                primary_parts.append(f"出口 {primary_ip}")
+            primary_latency = parse_int(primary_state.get("proxy_latency_ms"))
+            if primary_latency > 0:
+                primary_parts.append(f"延迟 {primary_latency} ms")
             proxy_gateway_status = {
                 "name": "本地代理网关",
                 "status": "running" if proxy_ok else "stopped",
-                "details": f"监听地址: {LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}",
+                "details": " · ".join(primary_parts),
                 "error": proxy_err,
                 "channel": 0,
                 "heartbeat": _channel_heartbeat(LOCAL_PROXY_PORT, True),

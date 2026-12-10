@@ -223,6 +223,15 @@ def _clean_channel_text(value: Any, limit: int) -> str:
     return text.strip()[:limit]
 
 
+def _clean_tag_text(value: Any, limit: int) -> str:
+    """标签关键词保留逗号 / 分号作为多值分隔符，其余字符仍按白名单过滤。"""
+    text = re.sub(r"[^\w一-龥\- ,，;；/|]", "", str(value or "").strip(), flags=re.UNICODE)
+    text = re.sub(r"\s{2,}", " ", text)
+    # 分隔符前后统一去掉空格，避免出现 "RU , JP" 这类脏数据。
+    text = re.sub(r"\s*([,，;；/|])\s*", r"\1", text)
+    return text.strip()[:limit]
+
+
 def normalize_channel_profiles(raw: Any, count: int | None = None) -> dict[str, dict[str, str]]:
     """归一化每通道独立策略：{ "0": {...}, "1": {...}, ... }，0 为主连接通道。"""
     if not isinstance(raw, dict):
@@ -245,11 +254,16 @@ def normalize_channel_profiles(raw: Any, count: int | None = None) -> dict[str, 
         # 此处只做轻量清洗，避免在模块初始化阶段前向引用后面才定义的
         # normalize_routing_country（会被 init 的 except 吞掉，导致端口回落到默认值）。
         force_country = str(value.get("force_country") or "").strip().upper()
+        node_tag = _clean_tag_text(value.get("node_tag"), 64)
+        tag_mode = str(value.get("tag_mode") or "").strip().lower()
+        if tag_mode not in ("any", "chain", "prefer_first"):
+            tag_mode = ""
         profiles[str(index)] = {
             "alias": _clean_channel_text(value.get("alias"), 20),
             "force_country": force_country,
             "routing_ip_type": ip_type,
-            "node_tag": _clean_channel_text(value.get("node_tag"), 24),
+            "node_tag": node_tag,
+            "tag_mode": tag_mode if node_tag else "",
             "prefer": prefer,
             "rotate_interval_minutes": normalize_rotate_minutes(value.get("rotate_interval_minutes")),
         }
@@ -270,15 +284,20 @@ def normalize_rotate_minutes(value: Any) -> int:
 def get_channel_profile(index: int, ui_cfg: dict[str, Any]) -> dict[str, str]:
     profiles = ui_cfg.get("channel_profiles") or {}
     if not isinstance(profiles, dict):
-        return {"alias": "", "force_country": "", "routing_ip_type": "", "node_tag": "", "prefer": ""}
+        return {"alias": "", "force_country": "", "routing_ip_type": "", "node_tag": "", "tag_mode": "", "prefer": "", "rotate_interval_minutes": 0}
     profile = profiles.get(str(index)) or {}
     if not isinstance(profile, dict):
-        return {"alias": "", "force_country": "", "routing_ip_type": "", "node_tag": "", "prefer": "", "rotate_interval_minutes": 0}
+        return {"alias": "", "force_country": "", "routing_ip_type": "", "node_tag": "", "tag_mode": "", "prefer": "", "rotate_interval_minutes": 0}
+    node_tag = _clean_tag_text(profile.get("node_tag"), 64)
+    tag_mode = str(profile.get("tag_mode") or "").strip().lower()
+    if tag_mode not in ("any", "chain", "prefer_first"):
+        tag_mode = ""
     return {
         "alias": _clean_channel_text(profile.get("alias"), 20),
         "force_country": str(profile.get("force_country") or "").strip().upper(),
         "routing_ip_type": str(profile.get("routing_ip_type") or "").strip(),
-        "node_tag": _clean_channel_text(profile.get("node_tag"), 24),
+        "node_tag": node_tag,
+        "tag_mode": tag_mode if node_tag else "",
         "prefer": str(profile.get("prefer") or "").strip(),
         "rotate_interval_minutes": normalize_rotate_minutes(profile.get("rotate_interval_minutes")),
     }
@@ -368,6 +387,7 @@ MAX_PROXY_CHANNELS = 20
 CHANNEL_HEALTH_INTERVAL_SECONDS = 90
 CHANNEL_RETRY_SECONDS = 20
 CHANNEL_NODE_COOLDOWN_SECONDS = 300
+CHANNEL_RECLAIM_CHECK_SECONDS = 60
 # 通道级定时轮换出口：0 关闭；有效值 5 ~ 1440 分钟。
 ROTATE_MIN_MINUTES = 5
 ROTATE_MAX_MINUTES = 1440
@@ -2339,14 +2359,39 @@ def build_proxy_channels_state(
     return channels
 
 
-def node_matches_tag(node: dict[str, Any], tag: str) -> bool:
-    keyword = tag.strip().lower()
-    if not keyword:
+def split_tag_keywords(tag: Any) -> list[str]:
+    """标签关键词按逗号 / 空格拆分，任一命中即可（JP,KR 等价于日本或韩国）。"""
+    return [k for k in re.split(r"[\s,，;；|]+", str(tag or "").strip().lower()) if k]
+
+
+def channel_tier_index(node: dict[str, Any] | None, keywords: list[str]) -> int:
+    """返回节点命中的最小档位下标；完全不命中返回 -1。"""
+    if not node:
+        return -1
+    for position, keyword in enumerate(keywords):
+        if node_matches_tag(node, keyword):
+            return position
+    return -1
+
+
+def node_matches_tag(node: dict[str, Any], tag: Any) -> bool:
+    keywords = split_tag_keywords(tag)
+    if not keywords:
         return True
     haystack = " ".join(str(node.get(key) or "") for key in (
         "id", "ip", "remote_host", "country", "country_short",
     )).lower()
-    return keyword in haystack
+    country_short = str(node.get("country_short") or "").strip().lower()
+    country_name = str(node.get("country") or "").strip().lower()
+    for keyword in keywords:
+        # 两位字母视为国家代码，精确比对，避免 jp / kr 误命中 IP 或主机名片段。
+        if re.fullmatch(r"[a-z]{2}", keyword):
+            if country_short == keyword or country_name == keyword:
+                return True
+            continue
+        if keyword in haystack:
+            return True
+    return False
 
 
 def channel_prefer_key(prefer: str):
@@ -2381,6 +2426,15 @@ def channel_node_candidates(index: int, ui_cfg: dict[str, Any]) -> list[dict[str
         and node_matches_tag(node, profile["node_tag"])
     ]
     candidates = apply_routing_filters(candidates, eff)
+    keywords = split_tag_keywords(profile["node_tag"])
+    if len(keywords) > 1 and profile.get("tag_mode") in ("chain", "prefer_first"):
+        # 顺序降级：按书写顺序逐档尝试，前一档有候选就不看后面的。
+        for keyword in keywords:
+            tier = [node for node in candidates if node_matches_tag(node, keyword)]
+            if tier:
+                tier.sort(key=channel_prefer_key(profile["prefer"]))
+                return tier
+        return []
     candidates.sort(key=channel_prefer_key(profile["prefer"]))
     return candidates
 
@@ -2550,6 +2604,7 @@ def proxy_channel_worker(channel: ProxyChannel) -> None:
                 continue
 
             last_health = time.time()
+            last_recheck = 0.0
             while not service_stopping.is_set() and not channel.stop_event.is_set():
                 channel.stop_event.wait(10)
                 if service_stopping.is_set() or channel.stop_event.is_set():
@@ -2598,6 +2653,34 @@ def proxy_channel_worker(channel: ProxyChannel) -> None:
                             channel.failed_at = time.time()
                             channel.set_status("connecting", "定时轮换出口", node_id="", pending_node_id="")
                             break
+                # 优先回切：当前不在第一档且通道空闲时，若第一档已恢复可用就主动切回去。
+                profile_now = get_channel_profile(channel.index, ui_cfg)
+                if (
+                    profile_now.get("tag_mode") == "prefer_first"
+                    and profile_now.get("node_tag")
+                    and time.time() - last_recheck >= CHANNEL_RECLAIM_CHECK_SECONDS
+                ):
+                    last_recheck = time.time()
+                    keywords = split_tag_keywords(profile_now.get("node_tag"))
+                    current_tier = channel_tier_index(node, keywords)
+                    if current_tier > 0:
+                        activity = proxy_server.channel_activity(channel.port)
+                        last_traffic = float(activity.get("last_traffic") or 0)
+                        busy = int(activity.get("connected", 0)) > 0 or (
+                            last_traffic > 0 and time.time() - last_traffic < ROTATE_BUSY_TRAFFIC_SECONDS
+                        )
+                        if not busy:
+                            better = channel_node_candidates(channel.index, ui_cfg)
+                            if better and channel_tier_index(better[0], keywords) < current_tier:
+                                log_to_json(
+                                    "INFO",
+                                    "Proxy",
+                                    f"通道 {channel.index} 第一档（{keywords[0]}）恢复可用，空闲回切到 {better[0].get('id')}",
+                                )
+                                channel.failed_node_id = node_id
+                                channel.failed_at = time.time()
+                                channel.set_status("connecting", "第一档恢复，回切中", node_id="", pending_node_id="")
+                                break
                 if time.time() - last_health >= CHANNEL_HEALTH_INTERVAL_SECONDS:
                     last_health = time.time()
                     activity = proxy_server.channel_activity(channel.port)
@@ -2754,6 +2837,7 @@ def save_channel_profile(
     node_tag: Any,
     prefer: Any,
     rotate_interval: Any = 0,
+    tag_mode: Any = "",
 ) -> dict[str, Any]:
     count, ui_cfg = _require_channel_index(index)
     ip_type = str(routing_ip_type or "").strip()
@@ -2763,11 +2847,16 @@ def save_channel_profile(
     if prefer_value not in _CHANNEL_PROFILE_PREFERS:
         prefer_value = ""
     rotate_value = normalize_rotate_minutes(rotate_interval)
+    tag_text = _clean_tag_text(node_tag, 64)
+    mode_value = str(tag_mode or "").strip().lower()
+    if mode_value not in ("any", "chain", "prefer_first"):
+        mode_value = ""
     profile = {
         "alias": _clean_channel_text(alias, 20),
         "force_country": normalize_routing_country(force_country),
         "routing_ip_type": "" if ip_type == "all" else ip_type,
-        "node_tag": _clean_channel_text(node_tag, 24),
+        "node_tag": tag_text,
+        "tag_mode": mode_value if tag_text else "",
         "prefer": prefer_value,
         "rotate_interval_minutes": rotate_value,
     }
@@ -3118,7 +3207,24 @@ def matches_routing_ip_type(node: dict[str, Any], mode: str, include_unknown: bo
 def normalized_country_name(country: Any, code: Any = "") -> str:
     return vpn_utils.country_to_zh(country, code)
 
-def normalize_routing_country(value: Any, nodes: list[dict[str, Any]] | None = None) -> str:
+def split_routing_countries(value: Any) -> list[str]:
+    """拆分固定国家字段：支持 "US,JP"、"美国 日本" 这类多值写法，保序去重。"""
+    text = str(value or "").strip()
+    if not text:
+        return []
+    parts = [p for p in re.split(r"[\s,，;；/|]+", text) if p]
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for part in parts:
+        key = part.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        ordered.append(part)
+    return ordered
+
+
+def normalize_single_routing_country(value: Any, nodes: list[dict[str, Any]] | None = None) -> str:
     target = str(value or "").strip()
     if not target:
         return ""
@@ -3134,7 +3240,27 @@ def normalize_routing_country(value: Any, nodes: list[dict[str, Any]] | None = N
             return code
     return target
 
+
+def normalize_routing_country(value: Any, nodes: list[dict[str, Any]] | None = None) -> str:
+    parts = split_routing_countries(value)
+    if not parts:
+        return ""
+    pool = nodes if nodes is not None else read_nodes()
+    normalized = [normalize_single_routing_country(part, pool) for part in parts]
+    return ",".join(dict.fromkeys([item for item in normalized if item]))
+
 def country_matches(
+    node_country: Any,
+    target_country: Any,
+    node_country_short: Any = "",
+) -> bool:
+    targets = split_routing_countries(target_country)
+    if not targets:
+        return False
+    return any(country_matches_single(node_country, item, node_country_short) for item in targets)
+
+
+def country_matches_single(
     node_country: Any,
     target_country: Any,
     node_country_short: Any = "",
@@ -4307,14 +4433,22 @@ INDEX_HTML = r"""<!doctype html>
     .proxy-probe-name { display: inline-flex; align-items: center; min-width: 0; }
     .proxy-probe-name > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .proxy-probe-badge { justify-self: start; }
-    .proxy-probe-ipblock { display: inline-flex; align-items: baseline; gap: 4px; min-width: 0; }
-    .proxy-probe-ip { font-weight: 600; color: var(--text-primary); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+    .proxy-probe-ipblock { display: inline-flex; align-items: baseline; gap: 4px; min-width: 0; white-space: nowrap; flex: none; }
+    .proxy-probe-ip { font-weight: 600; color: var(--text-primary); font-variant-numeric: tabular-nums; overflow-wrap: normal; }
     .proxy-probe-row[data-tone="bad"] .proxy-probe-ip { color: var(--text-primary); }
     .proxy-probe-latency { justify-self: end; text-align: right; color: var(--text-secondary); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
     .proxy-probe-latency[data-tone="good"] { color: #47d4a3; }
     .proxy-probe-latency[data-tone="fair"] { color: #f3bb62; }
     .proxy-probe-latency[data-tone="poor"] { color: #fa8395; }
     .proxy-probe-row[data-tone="busy"] .proxy-probe-latency { color: #f59e0b; }
+    @media (max-width: 760px) {
+      .proxy-probe-row { grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "name badge" "ip latency"; gap: 6px 12px; }
+      .proxy-probe-name { grid-area: name; }
+      .proxy-probe-name > span:first-child { white-space: normal; overflow: visible; text-overflow: clip; }
+      .proxy-probe-badge { grid-area: badge; justify-self: end; }
+      .proxy-probe-ipblock { grid-area: ip; }
+      .proxy-probe-latency { grid-area: latency; justify-self: end; }
+    }
     .gateway-probe-status { margin: 10px 0 0; padding: 8px 12px; border-radius: 8px; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; border: 1px solid #253043; color: var(--text-secondary); }
     .gateway-probe-status[data-tone="ok"] { border-color: rgba(16, 185, 129, 0.3); background: rgba(16, 185, 129, 0.08); color: #34d399; }
     .gateway-probe-status[data-tone="error"] { border-color: rgba(244, 63, 94, 0.3); background: rgba(244, 63, 94, 0.08); color: #fb7185; }
@@ -5219,7 +5353,23 @@ INDEX_HTML = r"""<!doctype html>
         </div>
         <div class="form-group" style="margin-bottom: 16px;">
           <label class="form-label" for="policy_tag">节点标签关键词</label>
-          <input id="policy_tag" class="input-field" maxlength="24" placeholder="匹配节点 IP / 国家 / 编号，可留空" autocomplete="off">
+          <input id="policy_tag" class="input-field" maxlength="64" placeholder="如 JP,KR 锁定两国；多个关键词逗号分隔，任一命中" autocomplete="off">
+          <p style="margin: 6px 0 0; font-size: 12px; color: var(--text-secondary); line-height: 1.5;">两位字母（JP、KR）按国家代码精确匹配，可一次填多个国家；其他关键词按 IP / 主机名包含匹配。与上方「固定国家」同时填写时需同时满足。</p>
+        </div>
+        <div class="form-group" style="margin-bottom: 16px;">
+          <label class="form-label">标签匹配方式</label>
+          <div class="option-group" id="policy_tag_mode_group">
+            <button type="button" class="option-card active" data-value="any" aria-pressed="true" onclick="setPolicyTagMode('any')">
+              <div class="option-card-title">并集</div><div class="option-card-desc">任一命中，取延迟最优</div>
+            </button>
+            <button type="button" class="option-card" data-value="chain" aria-pressed="false" onclick="setPolicyTagMode('chain')">
+              <div class="option-card-title">顺序降级</div><div class="option-card-desc">按书写顺序，前一档无节点才降级</div>
+            </button>
+            <button type="button" class="option-card" data-value="prefer_first" aria-pressed="false" onclick="setPolicyTagMode('prefer_first')">
+              <div class="option-card-title">优先回切</div><div class="option-card-desc">降级后第一档恢复，空闲时自动切回</div>
+            </button>
+          </div>
+          <p style="margin: 6px 0 0; font-size: 12px; color: var(--text-secondary); line-height: 1.5;">并集：RU,JP 表示俄或日，谁延迟低用谁。顺序降级：优先 RU，RU 无可用节点才降级到 JP。优先回切：在顺序降级基础上，RU 恢复可用且通道空闲时自动切回 RU。</p>
         </div>
         <div class="form-group" style="margin-bottom: 8px;">
           <label class="form-label" for="policy_prefer">选路优先级</label>
@@ -6269,12 +6419,14 @@ function openChannelNodePicker(index) {
 
 let policyChannelIndex = 0;
 let policyIpType = "";
+let policyTagMode = "any";
 
 function currentFormProfile() {
   return {
     force_country: $("policy_country") ? $("policy_country").value : "",
     routing_ip_type: policyIpType,
-    node_tag: $("policy_tag") ? $("policy_tag").value : ""
+    node_tag: $("policy_tag") ? $("policy_tag").value : "",
+    tag_mode: policyTagMode
   };
 }
 
@@ -6282,6 +6434,16 @@ function setPolicyIpType(value) {
   policyIpType = value;
   document.querySelectorAll("#policy_ip_type_group .option-card").forEach(card => {
     const selected = card.getAttribute("data-value") === value;
+    card.setAttribute("aria-pressed", selected ? "true" : "false");
+    card.classList.toggle("active", selected);
+  });
+  refreshPolicyHint(currentFormProfile());
+}
+
+function setPolicyTagMode(value) {
+  policyTagMode = ["any", "chain", "prefer_first"].includes(value) ? value : "any";
+  document.querySelectorAll("#policy_tag_mode_group .option-card").forEach(card => {
+    const selected = card.getAttribute("data-value") === policyTagMode;
     card.setAttribute("aria-pressed", selected ? "true" : "false");
     card.classList.toggle("active", selected);
   });
@@ -6321,6 +6483,7 @@ function applyPolicyProfileToForm(index) {
   $("policy_alias").value = profile.alias || "";
   populatePolicyCountries(profile.force_country || "");
   setPolicyIpType(profile.routing_ip_type || "");
+  setPolicyTagMode(profile.tag_mode || "any");
   $("policy_tag").value = profile.node_tag || "";
   $("policy_prefer").value = profile.prefer || "latency";
   $("policy_rotate").value = profile.rotate_interval_minutes || 0;
@@ -6371,6 +6534,7 @@ async function saveChannelProfile(e) {
         force_country: $("policy_country").value,
         routing_ip_type: policyIpType,
         node_tag: $("policy_tag").value,
+        tag_mode: policyTagMode,
         prefer: $("policy_prefer").value,
         rotate_interval_minutes: $("policy_rotate").value,
       })
@@ -6422,19 +6586,26 @@ function nodeMatchesRoutingIpType(node) {
 }
 
 function nodeMatchesCountryJs(node, country) {
-  const target = String(country || "").trim().toUpperCase();
-  if (!target) return true;
-  if (/^[A-Z]{2}$/.test(target) && String(node.country_short || "").trim().toUpperCase() === target) {
-    return true;
-  }
-  return translateCountry(node.country, node.country_short).toLowerCase() === translateCountry(target, target).toLowerCase();
+  const targets = String(country || "").split(/[\s,，;；/|]+/).map(s => s.trim()).filter(Boolean);
+  if (!targets.length) return true;
+  return targets.some(raw => {
+    const target = raw.toUpperCase();
+    if (/^[A-Z]{2}$/.test(target) && String(node.country_short || "").trim().toUpperCase() === target) {
+      return true;
+    }
+    return translateCountry(node.country, node.country_short).toLowerCase() === translateCountry(target, target).toLowerCase();
+  });
 }
 
 function nodeMatchesTagJs(node, tag) {
-  const kw = String(tag || "").trim().toLowerCase();
-  if (!kw) return true;
+  const kws = String(tag || "").split(/[\s,，;；|]+/).map(s => s.trim().toLowerCase()).filter(Boolean);
+  if (!kws.length) return true;
   const hay = [node.id, node.ip, node.remote_host, node.country, node.country_short].join(" ").toLowerCase();
-  return hay.indexOf(kw) >= 0;
+  const shortCode = String(node.country_short || "").trim().toLowerCase();
+  const countryName = String(node.country || "").trim().toLowerCase();
+  return kws.some(kw => /^[a-z]{2}$/.test(kw)
+    ? (shortCode === kw || countryName === kw)
+    : hay.indexOf(kw) >= 0);
 }
 
 // 与服务端 effective_channel_config() 对齐：全局为基线，策略非空即独立，脱离全局收藏/固定地区。
@@ -6472,13 +6643,25 @@ function renderChannelNodePicker() {
   const { eff, profile } = channelEffective(index);
   const ipTypeMode = eff.routing_ip_type === "residential" || eff.routing_ip_type === "hosting" ? eff.routing_ip_type : "all";
   const favorites = eff.routing_mode === "favorites" ? new Set(eff.favorite_node_ids || []) : null;
-  const candidates = nodes
+  let candidates = nodes
     .filter(n => n && n.probe_status === "available" && !used.has(n.id)
       && nodeMatchesIpType(n, ipTypeMode)
       && nodeMatchesCountryJs(n, eff.force_country)
-      && nodeMatchesTagJs(n, profile.node_tag)
-      && (!favorites || favorites.has(n.id)))
-    .sort((a, b) => (parseInt(a.latency_ms, 10) || 999999) - (parseInt(b.latency_ms, 10) || 999999));
+      && (!favorites || favorites.has(n.id)));
+  const tagKeywords = String(profile.node_tag || "").split(/[\s,，;；|]+/).map(s => s.trim()).filter(Boolean);
+  if (tagKeywords.length) {
+    if (String(profile.tag_mode || "") === "chain" || String(profile.tag_mode || "") === "prefer_first") {
+      let tier = [];
+      for (const kw of tagKeywords) {
+        tier = candidates.filter(n => nodeMatchesTagJs(n, kw));
+        if (tier.length) break;
+      }
+      candidates = tier;
+    } else {
+      candidates = candidates.filter(n => nodeMatchesTagJs(n, profile.node_tag));
+    }
+  }
+  candidates.sort((a, b) => (parseInt(a.latency_ms, 10) || 999999) - (parseInt(b.latency_ms, 10) || 999999));
   const pool = keyword
     ? candidates.filter(n => {
         const haystack = `${translateCountry(n.country, n.country_short)} ${n.country || ""} ${n.country_short || ""} ${nodeAddress(n)}`.toLowerCase();
@@ -9750,6 +9933,7 @@ class Handler(BaseHTTPRequestHandler):
                     payload.get("node_tag"),
                     payload.get("prefer"),
                     payload.get("rotate_interval_minutes"),
+                    payload.get("tag_mode"),
                 )
                 self.send_json({"ok": True, "channel": result, "message": "通道策略已保存，将在下一次选路时生效"})
             except ValueError as exc:

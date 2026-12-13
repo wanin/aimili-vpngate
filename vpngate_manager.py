@@ -225,7 +225,7 @@ def _clean_channel_text(value: Any, limit: int) -> str:
 
 def _clean_tag_text(value: Any, limit: int) -> str:
     """标签关键词保留逗号 / 分号作为多值分隔符，其余字符仍按白名单过滤。"""
-    text = re.sub(r"[^\w一-龥\- ,，;；/|]", "", str(value or "").strip(), flags=re.UNICODE)
+    text = re.sub(r"[^\w一-龥\- ,，;；/|.:]", "", str(value or "").strip(), flags=re.UNICODE)
     text = re.sub(r"\s{2,}", " ", text)
     # 分隔符前后统一去掉空格，避免出现 "RU , JP" 这类脏数据。
     text = re.sub(r"\s*([,，;；/|])\s*", r"\1", text)
@@ -369,6 +369,20 @@ API_URL = API_HTTPS_URL
 FETCH_INTERVAL_SECONDS = env_int("FETCH_INTERVAL_SECONDS", 1260, 1)
 CHECK_INTERVAL_SECONDS = env_int("CHECK_INTERVAL_SECONDS", 1260, 1)
 MAX_SCAN_ROWS = env_int("MAX_SCAN_ROWS", 300, 1)
+# VPN Gate 按请求方地址下发不同子集：同一时刻两个出口看到的列表交集可能极小，
+# 单视角永远只有一部分。并集只补主源没有的出口，按 IP 去重，总条数受 MAX_SCAN_ROWS 约束。
+UNION_SOURCES_ENABLED = str(os.environ.get("VPNGATE_UNION_SOURCES", "1")).strip().lower() not in {
+    "0", "false", "no", "off",
+}
+UNION_SUPPLEMENT_DEADLINE_SECONDS = env_int("VPNGATE_UNION_DEADLINE_SECONDS", 25, 5, 60)
+CHANNEL_SOURCE_ENABLED = str(os.environ.get("VPNGATE_CHANNEL_SOURCE", "1")).strip().lower() not in {
+    "0",
+    "false",
+    "no",
+    "off",
+}
+# 经通道节点出口取官方源要慢一些（实测一圈 60～90 秒），时限单独放开。
+CHANNEL_SOURCE_DEADLINE_SECONDS = env_int("VPNGATE_CHANNEL_DEADLINE_SECONDS", 90, 10, 180)
 API_FETCH_TIMEOUT_SECONDS = env_int("API_FETCH_TIMEOUT_SECONDS", 10, 1, 60)
 API_SOURCE_DEADLINE_SECONDS = env_int("API_SOURCE_DEADLINE_SECONDS", 10, 2, 30)
 OPENVPN_TEST_TIMEOUT_SECONDS = env_int("OPENVPN_TEST_TIMEOUT_SECONDS", 35, 1)
@@ -1071,7 +1085,14 @@ def read_socks5_connect_reply(sock: socket.socket) -> None:
 def format_host_port(host: str, port: int) -> str:
     return f"[{host}]:{port}" if ":" in host and not host.startswith("[") else f"{host}:{port}"
 
-def fetch_api_text_via_proxy(url: str, ptype: str, phost: str, pport: int, use_ssl_verify: bool = True) -> str:
+def fetch_api_text_via_proxy(
+    url: str,
+    ptype: str,
+    phost: str,
+    pport: int,
+    use_ssl_verify: bool = True,
+    timeout_seconds: int | None = None,
+) -> str:
     import socket
     import ssl
     import urllib.parse
@@ -1089,7 +1110,7 @@ def fetch_api_text_via_proxy(url: str, ptype: str, phost: str, pport: int, use_s
     s = None
     try:
         s = socket.socket(af, socket.SOCK_STREAM)
-        s.settimeout(API_FETCH_TIMEOUT_SECONDS)
+        s.settimeout(timeout_seconds or API_FETCH_TIMEOUT_SECONDS)
         s.connect((phost, pport))
         proxy_user, proxy_pass = vpn_utils.get_upstream_proxy_auth()
         if ptype == "socks":
@@ -1516,6 +1537,172 @@ def filter_candidates_by_discovery_countries(
         if str(candidate.get("country_short") or "").strip().upper() in selected
     ]
 
+def candidate_union_key(node: dict[str, Any]) -> str:
+    """并集去重键：按出口 IP，与 rows_to_candidates 里的 seen_ips 口径一致。"""
+    return str(node.get("ip") or "").strip()
+
+def merge_candidate_union(
+    base: list[dict[str, Any]],
+    extra: list[dict[str, Any]],
+    limit: int = MAX_SCAN_ROWS,
+) -> tuple[list[dict[str, Any]], int]:
+    """把第二个视角的候选按 IP 并入主列表，返回 (合并结果, 新增数量)。
+
+    主列表顺序优先，重复 IP 一律保留主列表那份，避免同一出口被两份配置覆盖。
+    """
+    seen = {candidate_union_key(node) for node in base if candidate_union_key(node)}
+    merged = list(base[:limit])
+    added = 0
+    for node in extra:
+        if len(merged) >= limit:
+            break
+        ip = candidate_union_key(node)
+        if not ip or ip in seen:
+            continue
+        seen.add(ip)
+        merged.append(node)
+        added += 1
+    return merged, added
+
+def supplement_candidate_sources(
+    base: list[dict[str, Any]],
+    attempted: set[str],
+    blacklist: dict[str, dict[str, Any]],
+    official_failed: bool = False,
+) -> tuple[list[dict[str, Any]], str]:
+    """用本次还没试过的节点源补充候选，返回 (合并结果, 说明文字)。
+
+    只补充尚未尝试过的源：主循环已经失败的源不再重试，避免在受限网络上重复付出超时。
+    任何一个补充源失败都只记日志，绝不影响已经拿到的列表。
+    """
+    merged = list(base)
+    notes: list[str] = []
+    for label, url in api_network_sources():
+        if label in attempted:
+            continue
+        try:
+            text = fetch_api_text_with_deadline(url, True, UNION_SUPPLEMENT_DEADLINE_SECONDS)
+            candidates = rows_to_candidates(parse_vpngate_rows(text), blacklist)
+            if not candidates:
+                continue
+            merged, added = merge_candidate_union(merged, candidates)
+            if added > 0:
+                notes.append(f"{label} +{added}")
+                log_to_json("INFO", "Main", f"并集补充 {label}：新增 {added} 个候选节点")
+        except Exception as exc:
+            print(f"[fetch_candidates] 并集补充源 {label} 失败: {exc}", flush=True)
+            log_to_json("WARNING", "Main", f"并集补充源 {label} 失败: {exc}")
+    if CHANNEL_SOURCE_ENABLED and official_failed:
+        merged, channel_added = supplement_official_via_channel(merged, blacklist)
+        if channel_added > 0:
+            notes.append(f"channel_official +{channel_added}")
+    return merged, "、".join(notes)
+
+def call_with_deadline(func: Any, deadline_seconds: int) -> Any:
+    """在独立线程里执行 func，超过时限抛 TimeoutError。"""
+    result_queue: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=1)
+
+    def worker() -> None:
+        try:
+            result_queue.put((True, func()))
+        except BaseException as exc:
+            result_queue.put((False, exc))
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    try:
+        ok, value = result_queue.get(timeout=deadline_seconds)
+    except queue.Empty:
+        raise TimeoutError(f"操作超过 {deadline_seconds} 秒总时限")
+    if ok:
+        return value
+    raise value
+
+
+def channel_proxy_ports() -> list[int]:
+    """返回本机正在监听的通道代理端口（SOCKS5），用于经节点出口取源。"""
+    ports: list[int] = []
+    try:
+        count = normalize_channel_count(load_ui_config().get("proxy_channel_count"))
+    except Exception:
+        count = 1
+    for index in range(max(1, min(count, MAX_PROXY_CHANNELS))):
+        port = LOCAL_PROXY_PORT + index
+        if port > 65535:
+            continue
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.4):
+                ports.append(port)
+        except OSError:
+            continue
+    return ports
+
+
+def supplement_official_via_channel(
+    base: list[dict[str, Any]],
+    blacklist: dict[str, dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """经通道节点出口再取一次官方源，返回 (合并结果, 新增数量)。
+
+    本机地址被 VPNGate 拉黑（429）时，官方子集只有节点出口能拿到。
+    通道刚起来时常见 SOCKS 拒绝（code=4 / 3004 找不到 tun 设备），这种「路由未就绪」
+    会等几秒再试，最多 3 轮；其它错误直接放弃，绝不影响已拿到的结果。
+    """
+    try:
+        deadline_at = time.time() + CHANNEL_SOURCE_DEADLINE_SECONDS
+        last_err: Exception | None = None
+        for attempt in range(1, 7):
+            ports = channel_proxy_ports()
+            if not ports:
+                log_to_json("INFO", "Main", "并集补充跳过通道代理：没有在监听的通道端口")
+                return base, 0
+            route_not_ready = False
+            for port in ports:
+                remaining = int(deadline_at - time.time())
+                if remaining < 15:
+                    break
+                try:
+                    text = call_with_deadline(
+                        lambda p=port, t=remaining: fetch_api_text_via_proxy(
+                            API_HTTPS_URL, "socks", "127.0.0.1", p, True, t
+                        ),
+                        remaining,
+                    )
+                    candidates = rows_to_candidates(parse_vpngate_rows(text), blacklist)
+                    if not candidates:
+                        raise ValueError("通道代理返回的快照没有可用候选")
+                    merged, added = merge_candidate_union(base, candidates)
+                    if added > 0:
+                        log_to_json(
+                            "INFO",
+                            "Main",
+                            f"并集补充 通道代理端口 {port} 取官方源：新增 {added} 个候选节点",
+                        )
+                    return merged, added
+                except Exception as exc:
+                    last_err = exc
+                    msg = str(exc)
+                    if "code=4" in msg or "3004" in msg or "ERR_ROUTE" in msg:
+                        route_not_ready = True
+                    print(
+                        f"[fetch_candidates] 通道代理端口 {port} 取官方源失败（第 {attempt} 轮）: {exc}",
+                        flush=True,
+                    )
+                    if remaining < 25:
+                        break
+            remaining = int(deadline_at - time.time())
+            if not route_not_ready or remaining < 25 or attempt >= 6:
+                break
+            time.sleep(10)
+        if last_err is not None:
+            log_to_json("WARNING", "Main", f"并集补充源 通道代理失败: {last_err}")
+        return base, 0
+    except Exception as exc:
+        print(f"[fetch_candidates] 通道代理取官方源异常: {exc}", flush=True)
+        log_to_json("WARNING", "Main", f"通道代理取官方源异常: {exc}")
+        return base, 0
+
+
 def fetch_candidates() -> list[dict[str, Any]]:
     blacklist = load_blacklist()
     discovery_countries = normalize_discovery_countries(
@@ -1524,7 +1711,10 @@ def fetch_candidates() -> list[dict[str, Any]]:
     last_err: Exception | None = None
     log_to_json("INFO", "Main", "开始按官方、GitHub Pages、本地缓存顺序拉取节点列表...")
 
+    attempted_sources: set[str] = set()
+    failed_sources: set[str] = set()
     for source_name, url in api_network_sources():
+        attempted_sources.add(source_name)
         try:
             msg = f"尝试节点源 {source_name}: {url}"
             print(f"[fetch_candidates] {msg}", flush=True)
@@ -1534,6 +1724,18 @@ def fetch_candidates() -> list[dict[str, Any]]:
             candidates = rows_to_candidates(rows, blacklist)
             if not candidates:
                 raise ValueError("节点源通过格式校验，但没有未被屏蔽的候选节点")
+
+            primary_count = len(candidates)
+            union_note = ""
+            if UNION_SOURCES_ENABLED:
+                candidates, union_note = supplement_candidate_sources(
+                    candidates,
+                    attempted_sources,
+                    blacklist,
+                    official_failed=any(
+                        name.startswith("official") for name in failed_sources
+                    ),
+                )
 
             mirror_generated_at = 0.0
             mirror_freshness = ""
@@ -1561,7 +1763,9 @@ def fetch_candidates() -> list[dict[str, Any]]:
                 last_fetch_status="ok",
                 last_fetch_source=source_name,
                 last_fetch_message=(
-                    f"从 {source_name} 成功获取 {len(candidates)} 个候选节点，{scope_message}{source_note}。"
+                    f"从 {source_name} 成功获取 {primary_count} 个候选节点，{scope_message}"
+                    f"{source_note}"
+                    f"{'；并集补充 ' + union_note + f'，合计 {len(candidates)} 个' if union_note else ''}。"
                 ),
                 mirror_generated_at=mirror_generated_at,
                 mirror_freshness=mirror_freshness,
@@ -1570,11 +1774,13 @@ def fetch_candidates() -> list[dict[str, Any]]:
             log_to_json(
                 "INFO",
                 "Main",
-                f"节点源 {source_name} 获取成功，共 {len(candidates)} 个候选节点，{scope_message}",
+                f"节点源 {source_name} 获取成功，共 {len(candidates)} 个候选节点，{scope_message}"
+                + (f"；并集补充 {union_note}" if union_note else ""),
             )
             return filtered_candidates
         except Exception as e:
             last_err = e
+            failed_sources.add(source_name)
             print(f"[fetch_candidates] 节点源 {source_name} 失败: {e}", flush=True)
             log_to_json("WARNING", "Main", f"节点源 {source_name} 失败: {e}")
 
@@ -2439,6 +2645,43 @@ def channel_node_candidates(index: int, ui_cfg: dict[str, Any]) -> list[dict[str
     return candidates
 
 
+def diagnose_empty_candidates(index: int, ui_cfg: dict[str, Any]) -> str:
+    """候选为空时区分原因：策略不匹配 / 节点不可用 / 被占用 / 冷却中。"""
+    with lock:
+        nodes = read_nodes()
+
+    used: set[str] = set()
+    if active_openvpn_node_id:
+        used.add(active_openvpn_node_id)
+    failed_id = ""
+    cooldown_left = 0
+    with channel_state_lock:
+        for other_index, other in proxy_channels.items():
+            if other_index != index and other.node_id:
+                used.add(other.node_id)
+        channel = proxy_channels.get(index)
+        if channel and channel.failed_node_id and time.time() - channel.failed_at < CHANNEL_NODE_COOLDOWN_SECONDS:
+            failed_id = channel.failed_node_id
+            cooldown_left = int(CHANNEL_NODE_COOLDOWN_SECONDS - (time.time() - channel.failed_at))
+
+    eff, profile, _independent = effective_channel_config(index, ui_cfg)
+    matched = [n for n in nodes if node_matches_tag(n, profile["node_tag"])]
+    matched = apply_routing_filters(matched, eff)
+    if not matched:
+        return "当前策略下没有匹配节点，请检查国家 / IP 类型 / 标签关键词"
+
+    available = [n for n in matched if n.get("probe_status") == "available"]
+    if not available:
+        return "匹配的节点暂不可用，等待节点检测"
+
+    not_used = [n for n in available if str(n.get("id") or "") not in used]
+    if not not_used:
+        return "可用节点均被其他通道占用，等待释放"
+    if failed_id and all(str(n.get("id") or "") == failed_id for n in not_used):
+        return f"候选节点冷却中，约 {max(cooldown_left, 0)} 秒后重试"
+    return "暂无可用节点，等待节点检测"
+
+
 def proxy_channel_node_usage() -> dict[str, list[int]]:
     """node_id -> 正在使用它的附加代理通道序号（#2 起，含切换中）。"""
     usage: dict[str, list[int]] = {}
@@ -2560,7 +2803,7 @@ def proxy_channel_worker(channel: ProxyChannel) -> None:
             if node is None:
                 candidates = channel_node_candidates(channel.index, ui_cfg)
                 if not candidates:
-                    channel.set_status("idle", "暂无可用节点，等待节点检测")
+                    channel.set_status("idle", diagnose_empty_candidates(channel.index, ui_cfg))
                     channel.stop_event.wait(CHANNEL_RETRY_SECONDS)
                     continue
                 node = candidates[0]
@@ -2896,6 +3139,31 @@ def _normalize_channel_index(value: Any) -> int | None:
     return None
 
 
+def _parse_allow_networks(raw: Any) -> list:
+    """解析通道 IP 白名单；空输入表示关闭白名单，返回空列表。"""
+    if isinstance(raw, str):
+        parts = re.split(r"[,\s;；，、]+", raw)
+    elif isinstance(raw, list):
+        parts = [str(x) for x in raw]
+    else:
+        parts = []
+    networks: list = []
+    seen: set[str] = set()
+    for part in parts:
+        token = part.strip()
+        if not token:
+            continue
+        try:
+            net = ipaddress.ip_network(token, strict=False)
+        except ValueError:
+            raise ValueError(f"IP 白名单条目无效：{token}")
+        key = str(net)
+        if key not in seen:
+            seen.add(key)
+            networks.append(net)
+    return networks
+
+
 def get_channel_auth_config(index: Any) -> dict[str, Any]:
     idx = _normalize_channel_index(index)
     ui_cfg = load_ui_config()
@@ -2905,11 +3173,18 @@ def get_channel_auth_config(index: Any) -> dict[str, Any]:
     # 兼容旧字段 enabled：旧版本把“鉴权启用”记在 enabled，新版本统一为 external（公网开放）。
     external = bool(entry.get("external", entry.get("enabled", False)))
     # 注意：通道口令只保存 PBKDF2 哈希，不再落盘明文，也不向前端回传明文。
+    try:
+        networks = _parse_allow_networks(entry.get("allow_ips"))
+    except ValueError:
+        log_to_json("WARNING", "Proxy", f"通道 #{idx + 1} IP 白名单存在无效条目，已按空名单处理")
+        networks = []
     return {
         "external": external,
         "username": str(entry.get("username") or ""),
         "password_hash": str(entry.get("password_hash") or ""),
         "password_set": bool(entry.get("password_hash")),
+        "allow_ips": [str(net) for net in networks],
+        "networks": networks,
     }
 
 
@@ -2925,13 +3200,15 @@ def verify_channel_auth(index: Any, username: str, password: str) -> bool:
     return auth_store.verify_hash(auth["password_hash"], str(password or ""))
 
 
-def save_channel_auth(index: Any, external: Any, username: Any, password: Any) -> dict[str, Any]:
+def save_channel_auth(index: Any, external: Any, username: Any, password: Any, allow_ips: Any = None) -> dict[str, Any]:
     idx = _normalize_channel_index(index)
     if idx is None:
         raise ValueError("缺少有效通道序号")
     external_flag = bool(external)
     uname = _clean_channel_text(username, 32)
     pwd = str(password or "")
+    networks = _parse_allow_networks(allow_ips)
+    allow_list = [str(net) for net in networks]
     ui_cfg = load_ui_config()
     table = _channel_auth_table(ui_cfg)
     existing = table.get(str(idx))
@@ -2952,6 +3229,7 @@ def save_channel_auth(index: Any, external: Any, username: Any, password: Any) -
             "external": True,
             "username": uname,
             "password_hash": new_hash,
+            "allow_ips": allow_list,
         }
     else:
         table.pop(str(idx), None)
@@ -2965,6 +3243,7 @@ def save_channel_auth(index: Any, external: Any, username: Any, password: Any) -
         "external": external_flag,
         "username": uname,
         "password_set": external_flag and bool(new_hash),
+        "allow_ips": allow_list if external_flag else [],
     }
 
 
@@ -2993,10 +3272,22 @@ def _proxy_auth_provider(port: Any = None) -> dict[str, Any]:
         return {"enabled": False, "username": "", "verify": lambda _u, _p: True}
     auth = get_channel_auth_config(index)
     if auth["external"]:
+        networks = auth["networks"]
+
+        def _source_allowed(ip: str | None) -> bool:
+            if not networks:
+                return True
+            try:
+                addr = ipaddress.ip_address(ip or "")
+            except ValueError:
+                return False
+            return any(addr in net for net in networks)
+
         return {
             "enabled": True,
             "username": auth["username"],
             "verify": lambda u, p: verify_channel_auth(index, u, p),
+            "source_allowed": _source_allowed,
         }
     # 未开放公网：拒绝外地来源；回环由 proxy_server 短路免密。
     return {"enabled": True, "username": "", "verify": lambda _u, _p: False}
@@ -5659,6 +5950,12 @@ INDEX_HTML = r"""<!doctype html>
           </div>
         </div>
 
+        <div class="form-group" style="margin-bottom: 14px;">
+          <label class="form-label" for="na_allow_ips">IP 白名单（可选）</label>
+          <input type="text" id="na_allow_ips" class="input-field" placeholder="每行一条，或逗号分隔：203.0.113.10, 198.51.100.0/24" autocomplete="off" style="flex: 1; font-family: 'JetBrains Mono', Consolas, monospace; font-size: 13px;">
+          <div class="form-hint" style="margin-top: 4px; font-size: 12px; color: var(--text-secondary);">填写允许接入的 IP 或网段（CIDR），仅放行列内来源；留空表示关闭白名单，仅靠账号口令鉴权。本机回环 127.0.0.1 / ::1 始终免密；命中白名单后仍需填写账号口令。不支持域名、国家/地区名；若前置 NAT 或反代，这里应填 NAT/反代出口 IP。</div>
+        </div>
+
         <div style="margin-bottom: 14px;">
           <button type="button" class="btn-secondary" style="height: 40px; padding: 0 16px; font-size: 13px;" onclick="randomChannelAuthCredentials()">随机生成账号和口令</button>
         </div>
@@ -7396,11 +7693,13 @@ async function openChannelAuthModal(index) {
       channelAuthPasswordSet = !!j.password_set;
       $("na_allow").checked = !!j.external;
       $("na_username").value = j.username || "";
+      $("na_allow_ips").value = (j.allow_ips || []).join(", ");
       // 口令不回显：已设置过时留空表示沿用原口令，需要改口令时重新输入。
       const mem = channelAuthMemory[channelAuthIndex];
       if (mem) {
         if (mem.username) $("na_username").value = mem.username;
         if (mem.password) $("na_password").value = mem.password;
+        if (mem.allow_ips !== undefined) $("na_allow_ips").value = mem.allow_ips;
       }
     }
   } catch (err) {
@@ -7408,6 +7707,7 @@ async function openChannelAuthModal(index) {
     if (mem) {
       if (mem.username) $("na_username").value = mem.username;
       if (mem.password) $("na_password").value = mem.password;
+      if (mem.allow_ips !== undefined) $("na_allow_ips").value = mem.allow_ips;
     }
   }
   const pwInput = $("na_password");
@@ -7451,7 +7751,8 @@ async function saveChannelAuth(e) {
         channel: channelAuthIndex,
         external: open,
         username: memUser,
-        password: memPass
+        password: memPass,
+        allow_ips: $("na_allow_ips").value
       })
     }, 15000);
     const data = await readJsonResponse(res, "保存访问凭据失败");
@@ -7460,7 +7761,8 @@ async function saveChannelAuth(e) {
         const prev = channelAuthMemory[channelAuthIndex] || {};
         channelAuthMemory[channelAuthIndex] = {
           username: memUser,
-          password: memPass || prev.password || ""
+          password: memPass || prev.password || "",
+          allow_ips: $("na_allow_ips").value
         };
       } else {
         delete channelAuthMemory[channelAuthIndex];
@@ -9316,6 +9618,7 @@ class Handler(BaseHTTPRequestHandler):
                     "external": auth["external"],
                     "username": auth["username"],
                     "password_set": auth["password_set"],
+                    "allow_ips": auth["allow_ips"],
                 })
             except ValueError as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.BAD_REQUEST)
@@ -9784,7 +10087,8 @@ class Handler(BaseHTTPRequestHandler):
                 old = get_channel_auth_config(channel_value)
                 result = save_channel_auth(
                     channel_value, payload.get("external"),
-                    payload.get("username"), payload.get("password")
+                    payload.get("username"), payload.get("password"),
+                    payload.get("allow_ips")
                 )
                 # 公网开放状态切换会改变监听绑定地址，需要重启 listener 生效。
                 restart_needed = bool(old["external"]) != bool(result["external"])

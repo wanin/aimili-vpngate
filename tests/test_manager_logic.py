@@ -14,6 +14,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import urllib.error
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -22,6 +23,7 @@ import proxy_server
 import panel_access
 import release_utils
 from scripts import build_release_archives
+from scripts import build_vpngate_mirror as mirror
 import snapshot_utils
 
 _import_data_dir = tempfile.TemporaryDirectory()
@@ -808,7 +810,8 @@ class ManagerLogicTests(unittest.TestCase):
             nodes = manager.fetch_candidates()
 
         self.assertEqual(["JP"], [node["country_short"] for node in nodes])
-        fetch_mock.assert_called_once_with(manager.API_HTTPS_URL, True)
+        # 主源成功后会用其余节点源做并集补充，因此抓取不止一次；第一次必须是主源。
+        self.assertEqual(manager.API_HTTPS_URL, fetch_mock.call_args_list[0].args[0])
         self.assertEqual(csv_text, manager.API_CACHE_FILE.read_text(encoding="utf-8"))
         self.assertIn("成功获取 2 个", manager.get_state()["last_fetch_message"])
         self.assertIn("保留 1 个", manager.get_state()["last_fetch_message"])
@@ -830,11 +833,41 @@ class ManagerLogicTests(unittest.TestCase):
             nodes = manager.fetch_candidates()
 
         self.assertEqual([], nodes)
-        fetch_mock.assert_called_once_with(manager.API_HTTPS_URL, True)
+        # 主源成功后会用其余节点源做并集补充，因此抓取不止一次；第一次必须是主源。
+        self.assertEqual(manager.API_HTTPS_URL, fetch_mock.call_args_list[0].args[0])
         state = manager.get_state()
         self.assertEqual("ok", state["last_fetch_status"])
         self.assertEqual("official_https", state["last_fetch_source"])
         self.assertIn("保留 0 个", state["last_fetch_message"])
+
+    def test_fetch_unions_second_source_by_ip(self) -> None:
+        """第二个视角的节点按 IP 并入主列表：VPNGate 按请求方地址下发不同子集。"""
+        primary = valid_snapshot_rows([("198.51.100.80", "Japan", "JP")])
+        extra = valid_snapshot_rows(
+            [
+                ("198.51.100.81", "Japan", "JP"),
+                ("198.51.100.82", "Korea", "KR"),
+            ]
+        )
+
+        def fake_fetch(url, verify=True, deadline=None):
+            return extra if "github.io" in url else primary
+
+        with (
+            mock.patch.object(manager, "fetch_api_text", side_effect=fake_fetch),
+            mock.patch.object(manager, "load_blacklist", return_value={}),
+            mock.patch.object(manager, "log_to_json"),
+        ):
+            nodes = manager.fetch_candidates()
+
+        self.assertEqual(
+            ["198.51.100.80", "198.51.100.81", "198.51.100.82"],
+            [node["ip"] for node in nodes],
+        )
+        message = manager.get_state()["last_fetch_message"]
+        self.assertIn("成功获取 1 个", message)
+        self.assertIn("并集补充", message)
+        self.assertIn("合计 3 个", message)
 
     def test_node_table_contains_latency_country_panel_and_test_action(self) -> None:
         self.assertIn('<th scope="col">延迟</th>', manager.INDEX_HTML)
@@ -2399,6 +2432,42 @@ class ProxyAuthTests(unittest.TestCase):
         finally:
             proxy_server.set_proxy_auth_provider(None)
 
+    def test_allowlist_allows_listed_and_blocks_other(self) -> None:
+        port = manager.LOCAL_PROXY_PORT
+        manager.save_channel_auth(0, True, "proxyuser", "proxy-pass-123", "203.0.113.10, 198.51.100.0/24")
+        proxy_server.set_proxy_auth_provider(manager._proxy_auth_provider)
+        try:
+            # 列内 IP 命中白名单，仍需账号口令；口令正确放行。
+            self.assertTrue(proxy_server.check_credentials("proxyuser", "proxy-pass-123", "203.0.113.10", port))
+            self.assertTrue(proxy_server.check_credentials("proxyuser", "proxy-pass-123", "198.51.100.7", port))
+            # 列外 IP 直接拒绝，即使口令正确。
+            self.assertFalse(proxy_server.check_credentials("proxyuser", "proxy-pass-123", "203.0.113.99", port))
+            # 回环始终免密。
+            self.assertTrue(proxy_server.check_credentials(None, None, "127.0.0.1", port))
+        finally:
+            proxy_server.set_proxy_auth_provider(None)
+
+    def test_empty_allowlist_disables_source_restriction(self) -> None:
+        port = manager.LOCAL_PROXY_PORT
+        manager.save_channel_auth(0, True, "proxyuser", "proxy-pass-123", "")
+        proxy_server.set_proxy_auth_provider(manager._proxy_auth_provider)
+        try:
+            self.assertTrue(proxy_server.check_credentials("proxyuser", "proxy-pass-123", "203.0.113.9", port))
+            self.assertFalse(proxy_server.check_credentials("proxyuser", "nope", "203.0.113.9", port))
+        finally:
+            proxy_server.set_proxy_auth_provider(None)
+
+    def test_invalid_allowlist_entry_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            manager.save_channel_auth(0, True, "user1", "secret", "not-an-ip")
+        with self.assertRaises(ValueError):
+            manager.save_channel_auth(0, True, "user1", "secret", "203.0.113.10/33")
+
+    def test_allowlist_persisted_and_returned(self) -> None:
+        manager.save_channel_auth(0, True, "user1", "secret", ["203.0.113.10", "198.51.100.0/24"])
+        auth = manager.get_channel_auth_config(0)
+        self.assertEqual(auth["allow_ips"], ["203.0.113.10/32", "198.51.100.0/24"])
+
     def test_channel_index_looks_up_by_local_port(self) -> None:
         ch = manager.ProxyChannel(1, manager.LOCAL_PROXY_PORT + 1)
         manager.proxy_channels[1] = ch
@@ -2440,6 +2509,7 @@ class ProxyAuthTests(unittest.TestCase):
         self.assertIn("randomChannelAuthCredentials", html)
         self.assertIn("toggleChannelAuthPasswordVisibility", html)
         self.assertIn('id="na_pw_toggle"', html)
+        self.assertIn('id="na_allow_ips"', html)
         self.assertIn("./api/channel_auth_save", html)
         # 旧的全局公网总开关已下放到通道级；高位外网端口已移除。
         self.assertNotIn('id="net_proxy_external"', html)
@@ -2532,6 +2602,66 @@ class WebErrorSanitizeTest(unittest.TestCase):
         label = h.version_string()
         self.assertNotIn("Python", label)
         self.assertNotIn("BaseHTTP", label)
+
+
+def _http_error(code: int, retry_after: int | None = None) -> urllib.error.HTTPError:
+    headers = http.client.HTTPMessage()
+    if retry_after is not None:
+        headers["Retry-After"] = str(retry_after)
+    return urllib.error.HTTPError("http://mirror", code, "msg", headers, None)
+
+
+class MirrorFetchRetryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.sleep_patch = mock.patch.object(mirror.time, "sleep")
+        self.sleep = self.sleep_patch.start()
+        self.addCleanup(self.sleep_patch.stop)
+
+    def test_retryable_status_and_network_errors(self) -> None:
+        self.assertTrue(mirror._is_retryable(_http_error(429)))
+        self.assertTrue(mirror._is_retryable(_http_error(503)))
+        self.assertFalse(mirror._is_retryable(_http_error(404)))
+        self.assertFalse(mirror._is_retryable(_http_error(403)))
+        self.assertTrue(mirror._is_retryable(urllib.error.URLError("dns")))
+        self.assertTrue(mirror._is_retryable(socket.timeout()))
+
+    def test_retries_transient_failure_then_succeeds(self) -> None:
+        calls = {"n": 0}
+
+        def fake(url: str, timeout: int) -> str:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise _http_error(503)
+            return "OK"
+
+        with mock.patch.object(mirror, "fetch_snapshot", side_effect=fake) as fetch:
+            result = mirror.fetch_snapshot_with_retry("u", 20)
+        self.assertEqual(result, "OK")
+        self.assertEqual(fetch.call_count, 2)
+        self.sleep.assert_called_once_with(5)
+
+    def test_non_retryable_fails_immediately(self) -> None:
+        with mock.patch.object(mirror, "fetch_snapshot", side_effect=_http_error(404)) as fetch:
+            with self.assertRaises(urllib.error.HTTPError):
+                mirror.fetch_snapshot_with_retry("u", 20)
+        self.assertEqual(fetch.call_count, 1)
+        self.sleep.assert_not_called()
+
+    def test_exhausts_retries_on_retryable_failure(self) -> None:
+        with mock.patch.object(mirror, "fetch_snapshot", side_effect=_http_error(503)) as fetch:
+            with self.assertRaises(urllib.error.HTTPError):
+                mirror.fetch_snapshot_with_retry("u", 20, attempts=3)
+        self.assertEqual(fetch.call_count, 3)
+        self.assertEqual(self.sleep.call_count, 2)
+        self.sleep.assert_any_call(5)
+        self.sleep.assert_any_call(10)
+
+    def test_retry_after_header_honored(self) -> None:
+        with mock.patch.object(mirror, "fetch_snapshot", side_effect=_http_error(429, 12)) as fetch:
+            with self.assertRaises(urllib.error.HTTPError):
+                mirror.fetch_snapshot_with_retry("u", 20, attempts=2)
+        self.assertEqual(fetch.call_count, 2)
+        self.sleep.assert_any_call(12)
 
 
 if __name__ == "__main__":

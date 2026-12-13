@@ -164,6 +164,9 @@ def check_credentials(username: str | None, password: str | None, source_ip: str
         return True
     prov = _provider_auth(port)
     if prov is not None:
+        source_check = prov.get("source_allowed")
+        if callable(source_check) and source_ip is not None and not source_check(source_ip):
+            return False
         if not prov.get("enabled"):
             return True
         if username is None or password is None:

@@ -364,6 +364,9 @@ MIRROR_META_URL = os.environ.get(
     "VPNGATE_MIRROR_META_URL",
     "https://wanin.github.io/aimili-vpngate/vpngate.meta.json",
 ).strip()
+# 镜像快照只允许向前推进。本次生成时间早于上次已接受值即判为回滚，直接放弃该源；
+# 容忍窗口用于吸收 CDN 与本地时钟的小幅抖动，不构成放行旧快照的依据。
+MIRROR_ROLLBACK_TOLERANCE_SECONDS = env_int("VPNGATE_MIRROR_ROLLBACK_TOLERANCE_SECONDS", 300, 0, 3600)
 # Kept as the primary URL for diagnostics and backwards-compatible state output.
 API_URL = API_HTTPS_URL
 FETCH_INTERVAL_SECONDS = env_int("FETCH_INTERVAL_SECONDS", 1260, 1)
@@ -450,6 +453,8 @@ UPSTREAM_PROXY_AUTH_FILE = DATA_DIR / "upstream_proxy_auth.txt"
 BLACKLIST_FILE = DATA_DIR / "blacklist.json"
 API_CACHE_FILE = DATA_DIR / "api_snapshot.csv"
 API_CACHE_META_FILE = DATA_DIR / "api_snapshot.meta.json"
+# 附加代理通道上次成功使用的节点：服务重启（改配置/升级/崩溃拉起）后据此自动接回。
+CHANNEL_LAST_NODES_FILE = DATA_DIR / "channel_last_nodes.json"
 BUNDLED_SNAPSHOT_FILE = ROOT_DIR / "mirror" / "vpngate.csv"
 WEB_LOG_MAX_ENTRIES = 500
 _last_cleanup_time = 0.0
@@ -465,6 +470,7 @@ openvpn_processes: set[subprocess.Popen[str]] = set()
 login_attempts: dict[str, deque[float]] = {}  # 每个来源 IP 的失败时间戳
 maintenance_lock = threading.Lock()
 connection_attempt_lock = threading.Lock()
+channel_last_node_lock = threading.Lock()
 background_refill_lock = threading.Lock()
 background_refill_cancel_event = threading.Event()
 background_refill_thread: threading.Thread | None = None
@@ -1495,6 +1501,41 @@ def read_mirror_freshness(csv_text: str) -> tuple[float, str]:
     freshness = "，超过 30 分钟更新目标" if age_seconds > 1800 else ""
     return generated_at, f"镜像生成于 {age}前{freshness}"
 
+def guard_mirror_rollback(csv_text: str, generated_at: float) -> str:
+    """拒绝比上次已接受快照更旧的镜像，返回给日志用的说明。
+
+    只记录“已接受的镜像快照”，不会被官方源或通道兜底的成功结果清空，
+    因此官方源长期可用后再回落到镜像时，判断基准仍然有效。
+    抛出的异常由 fetch_candidates 按源失败处理：继续尝试下一个源，不落到缓存。
+    """
+    encoded = csv_text.encode("utf-8")
+    digest = hashlib.sha256(encoded).hexdigest()
+    state = get_state()
+    try:
+        accepted_at = float(state.get("mirror_accepted_generated_at") or 0)
+    except (TypeError, ValueError):
+        accepted_at = 0.0
+    accepted_sha = str(state.get("mirror_accepted_sha256") or "")
+    if accepted_at > 0:
+        if generated_at + MIRROR_ROLLBACK_TOLERANCE_SECONDS < accepted_at:
+            raise ValueError(
+                f"镜像快照回滚：本次生成于 {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(generated_at))}，"
+                f"已接受过 {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(accepted_at))}"
+            )
+        if generated_at == accepted_at and accepted_sha and accepted_sha != digest:
+            raise ValueError("镜像快照冲突：同一生成时间出现不同内容")
+    set_state(
+        mirror_accepted_generated_at=generated_at,
+        mirror_accepted_sha256=digest,
+        mirror_accepted_at=time.time(),
+    )
+    if accepted_at <= 0:
+        return ""
+    delta = int(generated_at - accepted_at)
+    if delta <= 0:
+        return f"，镜像快照在容忍窗口内回退 {-delta} 秒"
+    return f"，镜像快照前进 {delta} 秒"
+
 
 def rows_to_candidates(
     rows: list[dict[str, str]],
@@ -1815,6 +1856,7 @@ def fetch_candidates() -> list[dict[str, Any]]:
             mirror_freshness = ""
             if source_name.startswith("github_pages"):
                 mirror_generated_at, mirror_freshness = read_mirror_freshness(api_text)
+                mirror_freshness += guard_mirror_rollback(api_text, mirror_generated_at)
 
             # Plain HTTP remains available for older machines, but never replaces
             # the last snapshot obtained through an authenticated HTTPS channel.
@@ -2602,6 +2644,41 @@ def channel_bind_host(index: int) -> str:
     return LOCAL_PROXY_HOST
 
 
+def load_channel_last_nodes() -> dict[str, str]:
+    """读取各附加通道上次成功连上的节点 ID，用于服务重启后自动接回。"""
+    raw = read_json(CHANNEL_LAST_NODES_FILE, {})
+    if not isinstance(raw, dict):
+        return {}
+    result: dict[str, str] = {}
+    for key, value in raw.items():
+        text = str(key or "").strip()
+        node_id = str(value or "").strip()
+        if text.isdigit() and 0 < int(text) < MAX_PROXY_CHANNELS and node_id:
+            result[text] = node_id
+    return result
+
+
+def save_channel_last_node(index: int, node_id: str) -> None:
+    """记住附加通道正在用的节点；写入失败只记日志，不影响通道本身。"""
+    if index <= 0:
+        return
+    node_id = str(node_id or "").strip()
+    with channel_last_node_lock:
+        table = load_channel_last_nodes()
+        if node_id:
+            if table.get(str(index)) == node_id:
+                return
+            table[str(index)] = node_id
+        elif str(index) in table:
+            table.pop(str(index), None)
+        else:
+            return
+        try:
+            write_json(CHANNEL_LAST_NODES_FILE, table)
+        except OSError as exc:
+            log_to_json("WARNING", "Proxy", f"通道 #{index + 1} 上次节点记录保存失败: {exc}")
+
+
 def build_proxy_channels_state(
     current_state: dict[str, Any],
     count: int,
@@ -2944,6 +3021,7 @@ def proxy_channel_worker(channel: ProxyChannel) -> None:
                 channel.consecutive_failures = 0
                 channel.alias = get_channel_profile(channel.index, ui_cfg)["alias"]
                 mark_node_connected_via_channel(node_id, channel.index, channel.port)
+                save_channel_last_node(channel.index, node_id)
                 log_to_json(
                     "INFO",
                     "Proxy",
@@ -3073,6 +3151,9 @@ def proxy_channel_worker(channel: ProxyChannel) -> None:
 def start_proxy_channels(count: int) -> int:
     count = normalize_channel_count(count)
     started = 0
+    # 服务重启（改配置/升级/崩溃拉起）后，各附加通道按上次的节点自动接回，
+    # 不再掉回 idle 且不监听端口；手动断开的通道由 disabled_channel_indexes 拦住。
+    last_nodes = load_channel_last_nodes()
     for index in range(1, count):
         if LOCAL_PROXY_PORT + index > 65535:
             print(f"[代理通道] 端口 {LOCAL_PROXY_PORT + index} 超出范围，跳过通道 {index}", flush=True)
@@ -3081,6 +3162,9 @@ def start_proxy_channels(count: int) -> int:
             if index in proxy_channels:
                 continue
             channel = ProxyChannel(index, LOCAL_PROXY_PORT + index)
+            last_node_id = last_nodes.get(str(index), "")
+            if last_node_id:
+                channel.desired_node_id = last_node_id
             proxy_channels[index] = channel
         # Keep probe/test tunnels away from the device numbers channels reserve.
         with test_indexes_lock:
@@ -10476,9 +10560,9 @@ def main() -> None:
         tls_enabled = False
         if UI_TLS_CERT and UI_TLS_KEY and Path(UI_TLS_CERT).is_file() and Path(UI_TLS_KEY).is_file():
             try:
-                server.socket = ssl.wrap_socket(
-                    server.socket, certfile=UI_TLS_CERT, keyfile=UI_TLS_KEY, server_side=True
-                )
+                tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                tls_context.load_cert_chain(certfile=UI_TLS_CERT, keyfile=UI_TLS_KEY)
+                server.socket = tls_context.wrap_socket(server.socket, server_side=True)
                 tls_enabled = True
             except OSError as exc:
                 proxy_listener.close()

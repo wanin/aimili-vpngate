@@ -1,3 +1,51 @@
+# AimiliVPN V2.3.8 SSL 证书菜单 · 镜像回滚防护 · 通道自动接回 · 取源兜底
+
+## SSL 证书 · 内置菜单（`ml ssl`）
+
+- 新增 SSL 模块，证书申请与续签全部在 `ml` 菜单内完成：菜单 `s` 入口或命令 `ml ssl issue <域名> [dns|http]`、`ml ssl renew`、`ml ssl status`、`ml ssl off`。
+- 两套独立验证方式，互不依赖：
+  - **Cloudflare DNS-01**：只需 API Token（Zone.DNS 编辑权限），不需要 80 端口，域名解析可以先不指向本机。
+  - **HTTP-01**：用 80 端口做验证，适合没有 Cloudflare 账号、域名直接解析到本机的情况。
+- 使用 Let's Encrypt，密钥算法统一 `ec-384`（不再使用 `ec-256`）。
+- 签发后自动开启面板 HTTPS 并重启服务；acme.sh 自带续期 cron（剩余 30 天自动续），续期成功自动重启服务，无需手工操作；菜单里的续期项作为手动兜底。
+- 交互式选择验证方式时对 EOF 做了保护，非交互环境（管道、脚本调用）不会崩溃退出。
+- 申请失败时按「Token 权限不足 / 域名 NS 未托管在 Cloudflare / DNS 传播超时」给出排查方向，并提示删除 `_ecc` 残留后重试。
+
+## 面板 TLS · Python 3.12 兼容
+
+- `ssl.wrap_socket` 改为 `ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)` + `load_cert_chain` + `wrap_socket`。`ssl.wrap_socket` 在 Python 3.12 已被移除，此前启用 TLS 会直接报错。
+
+## 镜像快照 · 回滚防护
+
+- 新增 `guard_mirror_rollback`：镜像快照只允许向前推进，本次生成时间早于上次已接受值即判为回滚，直接放弃该源，不落缓存。
+- 容忍窗口默认 300 秒（环境变量 `VPNGATE_MIRROR_ROLLBACK_TOLERANCE_SECONDS` 可调），用于吸收 CDN 与本地时钟抖动，不构成放行旧快照的依据。
+
+## 代理通道 · 重启自动接回
+
+- 各附加通道记录上次成功连上的节点（`channel_last_nodes.json`），服务重启、升级或崩溃拉起后自动按上次节点接回，不再掉回空闲且不监听端口。
+- 手动断开的通道仍由 `disabled_channel_indexes` 拦住，不会被自动拉起。
+
+## 取源兜底 · 超时放宽
+
+- 在线源全部失败时，经已建立的通道出口补拉官方源与镜像源，避免完全断流。
+- API 拉取超时、源总时限与并集补充时限统一放宽到 30 秒，弱网和跨境线路下不再过早放弃。
+
+## 修复
+
+- `ml ssl status` 的「剩余 X 天」此前恒显示 None：`openssl x509 -enddate` 输出键为 `notAfter`，代码按 `enddate` 取值未做归一化，已修正。
+
+## 兼容性
+
+- 未使用 SSL 的机器行为不变：没有 `certs/`、`acme/` 与 systemd drop-in 时面板仍是 HTTP。
+- 新增状态文件 `channel_last_nodes.json`，缺失时按空处理；旧配置可直接沿用。
+- 升级不会删除 `certs/`、`acme/`、`ui_auth.json` 与 `/root/.acme.sh`。
+
+## 校验
+
+- `python -m unittest discover -s tests` 共 158 项通过。
+
+---
+
 # AimiliVPN V2.3.7 通道 IP 白名单 · 多视角并集补充 · 镜像拉取有限重试
 
 ## 通道凭证 · IP 白名单

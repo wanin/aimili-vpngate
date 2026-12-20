@@ -821,6 +821,460 @@ def configure_credentials():
         elif key == '3' or key == 'q' or key == '\x03':
             break
 
+# --- aimili ssl begin ---
+SSL_CERT_DIR = "/opt/aimilivpn/certs"
+SSL_ACME_DIR = "/opt/aimilivpn/acme"
+SSL_CF_TOKEN_FILE = os.path.join(SSL_ACME_DIR, "cf_token.txt")
+SSL_DOMAIN_FILE = os.path.join(SSL_ACME_DIR, "domain.txt")
+SSL_MODE_FILE = os.path.join(SSL_ACME_DIR, "verify_mode.txt")
+SSL_DROPIN_DIR = "/etc/systemd/system/aimilivpn.service.d"
+SSL_DROPIN_FILE = os.path.join(SSL_DROPIN_DIR, "tls.conf")
+SSL_FULLCHAIN = os.path.join(SSL_CERT_DIR, "fullchain.pem")
+SSL_PRIVKEY = os.path.join(SSL_CERT_DIR, "privkey.pem")
+
+SSL_MODE_LABELS = {
+    "dns-cf": "Cloudflare DNS-01",
+    "http-standalone": "HTTP-01 (80 端口 standalone)",
+    "http-webroot": "HTTP-01 (webroot 复用站点目录)",
+}
+
+
+def ssl_acme_bin():
+    home = os.path.join(os.path.expanduser("~"), ".acme.sh")
+    for path in (os.path.join(home, "acme.sh"), "/root/.acme.sh/acme.sh", "/usr/local/bin/acme.sh"):
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    found = shutil.which("acme.sh")
+    return found or ""
+
+
+def ssl_ask(prompt):
+    try:
+        return input(prompt)
+    except (EOFError, KeyboardInterrupt):
+        return None
+
+
+def ssl_read_text(path):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return handle.read().strip()
+    except OSError:
+        return ""
+
+
+def ssl_write_secret(path, value):
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    try:
+        os.chmod(directory, 0o700)
+    except OSError:
+        pass
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(value + "\n")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def ssl_domain():
+    return ssl_read_text(SSL_DOMAIN_FILE)
+
+
+def ssl_verify_mode():
+    return ssl_read_text(SSL_MODE_FILE)
+
+
+def ssl_normalize_mode(raw):
+    raw = (raw or "").strip().lower()
+    if raw in ("dns", "cf", "cloudflare", "dns-cf", "dns_cf"):
+        return "dns-cf"
+    if raw in ("http", "80", "standalone", "http-01", "http-standalone"):
+        return "http-standalone"
+    if raw in ("webroot", "http-webroot"):
+        return "http-webroot"
+    return ""
+
+
+def ssl_port_free(port):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("0.0.0.0", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def ssl_port_owner(port):
+    try:
+        result = subprocess.run(["ss", "-lntp", "sport = :%d" % port],
+                                capture_output=True, text=True, timeout=8)
+    except Exception:
+        return ""
+    for line in (result.stdout or "").splitlines():
+        if "LISTEN" in line:
+            return line.strip()
+    return ""
+
+
+def ssl_cert_summary():
+    if not os.path.isfile(SSL_FULLCHAIN):
+        return None
+    try:
+        result = subprocess.run(
+            ["openssl", "x509", "-in", SSL_FULLCHAIN, "-noout", "-subject", "-issuer", "-enddate"],
+            capture_output=True, text=True, timeout=15,
+        )
+    except Exception:
+        return None
+    if result.returncode != 0:
+        return None
+    info = {"subject": "", "issuer": "", "enddate": "", "days": None}
+    for raw in result.stdout.splitlines():
+        key, _, value = raw.partition("=")
+        key = key.strip().lower()
+        if key == "notafter":
+            key = "enddate"
+        if key in ("subject", "issuer", "enddate"):
+            info[key] = value.strip()
+    if info["enddate"]:
+        try:
+            import calendar
+            stamp = time.strptime(" ".join(info["enddate"].split()), "%b %d %H:%M:%S %Y %Z")
+            info["days"] = int((calendar.timegm(stamp) - time.time()) // 86400)
+        except Exception:
+            info["days"] = None
+    return info
+
+
+def ssl_cron_present():
+    for path in ("/etc/cron.d/acme.sh", "/etc/cron.d/acmeSh"):
+        if os.path.isfile(path):
+            return True
+    try:
+        result = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=10)
+    except Exception:
+        return False
+    return "acme.sh" in (result.stdout or "")
+
+
+def ssl_install_acme():
+    print("未检测到 acme.sh，将使用官方脚本安装: curl https://get.acme.sh | sh")
+    email = ssl_ask("ACME 注册邮箱（可留空，直接回车跳过）: ")
+    email = (email or "").strip()
+    import shlex
+    if email:
+        command = "curl -fsSL https://get.acme.sh | sh -s email=" + shlex.quote(email)
+    else:
+        command = "curl -fsSL https://get.acme.sh | sh"
+    if subprocess.run(["bash", "-c", command]).returncode != 0:
+        print("acme.sh 安装失败，请检查网络后重试。")
+        return False
+    acme = ssl_acme_bin()
+    if not acme:
+        print("安装命令已执行，但未找到 acme.sh 可执行文件。")
+        return False
+    subprocess.run([acme, "--set-default-ca", "--server", "letsencrypt"], capture_output=True, text=True)
+    print("acme.sh 已安装: " + acme)
+    return True
+
+
+def ssl_choose_mode():
+    print("请选择域名验证方式：")
+    print("  [1] Cloudflare DNS-01  —— 需要 CF API Token，不占端口，支持通配符")
+    print("  [2] HTTP-01 80 端口    —— 域名 A 记录必须指向本机，80 需公网可达")
+    choice = ssl_ask("选择 (1/2): ")
+    if choice is None:
+        return ""
+    choice = choice.strip()
+    if choice == "1":
+        return "dns-cf"
+    if choice == "2":
+        return "http-standalone"
+    return ""
+
+
+def ssl_finalize(domain, mode):
+    acme = ssl_acme_bin()
+    env = dict(os.environ)
+    if mode.startswith("dns"):
+        token = ssl_read_text(SSL_CF_TOKEN_FILE)
+        if token:
+            env["CF_Token"] = token
+    os.makedirs(SSL_CERT_DIR, exist_ok=True)
+    try:
+        os.chmod(SSL_CERT_DIR, 0o700)
+    except OSError:
+        pass
+    reload_cmd = "systemctl restart aimilivpn" if shutil.which("systemctl") else "rc-service aimilivpn restart"
+    command = [acme, "--install-cert", "-d", domain, "--ecc",
+               "--key-file", SSL_PRIVKEY,
+               "--fullchain-file", SSL_FULLCHAIN,
+               "--reloadcmd", reload_cmd]
+    if subprocess.run(command, env=env).returncode != 0:
+        print("证书落地失败，面板保持原状。")
+        return
+    try:
+        os.chmod(SSL_PRIVKEY, 0o600)
+        os.chmod(SSL_FULLCHAIN, 0o644)
+    except OSError:
+        pass
+    ssl_write_secret(SSL_DOMAIN_FILE, domain)
+    ssl_write_secret(SSL_MODE_FILE, mode)
+    if shutil.which("systemctl"):
+        os.makedirs(SSL_DROPIN_DIR, exist_ok=True)
+        with open(SSL_DROPIN_FILE, "w", encoding="utf-8") as handle:
+            handle.write("[Service]\n")
+            handle.write("Environment=UI_TLS_CERT=" + SSL_FULLCHAIN + "\n")
+            handle.write("Environment=UI_TLS_KEY=" + SSL_PRIVKEY + "\n")
+        subprocess.run(["systemctl", "daemon-reload"])
+    else:
+        print("未检测到 systemd，请手动设置 UI_TLS_CERT / UI_TLS_KEY 环境变量。")
+    print("=" * 55)
+    print("证书已就绪，正在重启服务...")
+    restart_service()
+    info = ssl_cert_summary()
+    if info:
+        print("签发机构: " + info["issuer"])
+        print("到期时间: " + info["enddate"] + "（剩余 " + str(info["days"]) + " 天）")
+    print("验证方式: " + SSL_MODE_LABELS.get(mode, mode))
+    print("访问地址: https://" + domain + ":<面板端口><后缀>/")
+    if mode.startswith("dns"):
+        print("注意: 该域名 A 记录要指向本机公网 IP，Cloudflare 里设为灰云（仅 DNS）。")
+    else:
+        print("注意: 该域名 A 记录必须指向本机公网 IP；后续续期会临时占用 80 端口。")
+
+
+def ssl_issue(domain, mode=None, webroot=None):
+    domain = (domain or "").strip().lower()
+    if not domain or "/" in domain or " " in domain:
+        print("用法: ml ssl issue <域名> [dns|http]")
+        print("  dns  = Cloudflare DNS-01（不填则交互询问）")
+        print("  http = HTTP-01 80 端口")
+        return
+    if not ssl_acme_bin() and not ssl_install_acme():
+        return
+    acme = ssl_acme_bin()
+    raw_mode = (mode or "").strip()
+    mode = ssl_normalize_mode(raw_mode)
+    if not mode:
+        if raw_mode:
+            print("无法识别的验证方式: " + raw_mode)
+            print("可用: dns | http")
+            return
+        mode = ssl_choose_mode()
+        if not mode:
+            print("已取消。非交互环境请显式指定: ml ssl issue <域名> dns|http")
+            return
+    env = dict(os.environ)
+
+    if mode == "dns-cf":
+        token = ssl_read_text(SSL_CF_TOKEN_FILE)
+        if not token:
+            import getpass
+            print("需要 Cloudflare API Token：权限 Zone -> DNS -> Edit，范围仅限该域名所在 zone。")
+            try:
+                token = getpass.getpass("Token（输入不回显）: ").strip()
+            except (KeyboardInterrupt, EOFError):
+                print("\n已取消。")
+                return
+            if not token:
+                print("未提供 Token，已取消。")
+                return
+            ssl_write_secret(SSL_CF_TOKEN_FILE, token)
+            print("Token 已保存: " + SSL_CF_TOKEN_FILE)
+        env["CF_Token"] = token
+        print("正在通过 Cloudflare DNS-01 申请证书: " + domain)
+        command = [acme, "--issue", "--dns", "dns_cf", "-d", domain,
+                   "--keylength", "ec-384", "--server", "letsencrypt"]
+    else:
+        if mode == "http-standalone" and not ssl_port_free(80):
+            owner = ssl_port_owner(80)
+            print("[!] 80 端口已被占用，standalone 方式无法监听。")
+            if owner:
+                print("    " + owner)
+            print("    [1] 输入网站根目录，改用 webroot 方式")
+            print("    [2] 取消（先停掉占用 80 的服务再重试）")
+            pick = ssl_ask("选择 (1/2): ")
+            if pick is None or pick.strip() != "1":
+                print("已取消。")
+                return
+            webroot = ssl_ask("网站根目录（例如 /www/wwwroot/example.com）: ")
+            if webroot is None:
+                print("已取消。")
+                return
+            webroot = webroot.strip()
+            if not webroot or not os.path.isdir(webroot):
+                print("目录不存在，已取消。")
+                return
+            mode = "http-webroot"
+        if mode == "http-webroot":
+            if not webroot or not os.path.isdir(webroot):
+                print("webroot 目录不可用，已取消。")
+                return
+            print("正在通过 HTTP-01 (webroot " + webroot + ") 申请证书: " + domain)
+            command = [acme, "--issue", "-d", domain, "--webroot", webroot,
+                       "--keylength", "ec-384", "--server", "letsencrypt"]
+        else:
+            print("正在通过 HTTP-01 (80 端口 standalone) 申请证书: " + domain)
+            print("前提: 域名 A 记录已指向本机公网 IP，且 80 端口对公网放行。")
+            command = [acme, "--issue", "-d", domain, "--standalone",
+                       "--keylength", "ec-384", "--server", "letsencrypt"]
+
+    if subprocess.run(command, env=env).returncode != 0:
+        print("申请失败。以上方 acme.sh 的原始输出为准，提示里只列常见方向：")
+        if mode == "dns-cf":
+            print("  - acme.sh 版本更新导致的参数弃用（如 keylength）")
+            print("  - Token 权限不足或未绑定该 zone")
+            print("  - 域名 NS 未托管在 Cloudflare")
+            print("  - DNS 传播超时，可稍后重试")
+        else:
+            print("  - 80 端口未对公网放行或被运营商屏蔽")
+            print("  - 域名 A 记录未指向本机公网 IP")
+            print("  - webroot 目录与站点根不一致")
+        return
+    ssl_finalize(domain, mode)
+
+
+def ssl_renew():
+    domain = ssl_domain()
+    if not domain:
+        print("尚未配置证书。请先执行: ml ssl issue <域名>")
+        return
+    acme = ssl_acme_bin()
+    if not acme:
+        print("未找到 acme.sh，请重新执行 ml ssl issue。")
+        return
+    mode = ssl_verify_mode() or "dns-cf"
+    env = dict(os.environ)
+    if mode.startswith("dns"):
+        token = ssl_read_text(SSL_CF_TOKEN_FILE)
+        if not token:
+            print("缺少 Cloudflare Token，请重新执行 ml ssl issue。")
+            return
+        env["CF_Token"] = token
+    else:
+        if not ssl_port_free(80):
+            print("80 端口被占用，HTTP-01 续期会失败。请先释放 80 端口。")
+            return
+    print("正在强制续期证书: " + domain + "（" + SSL_MODE_LABELS.get(mode, mode) + "）")
+    if subprocess.run([acme, "--renew", "-d", domain, "--ecc", "--force"], env=env).returncode != 0:
+        print("续期失败。请检查验证方式对应的前提条件是否仍然满足。")
+        return
+    print("续期完成，acme.sh 会按登记的 reloadcmd 重启服务。")
+    info = ssl_cert_summary()
+    if info:
+        print("到期时间: " + info["enddate"] + "（剩余 " + str(info["days"]) + " 天）")
+
+
+def ssl_off():
+    removed = False
+    if os.path.exists(SSL_DROPIN_FILE):
+        os.unlink(SSL_DROPIN_FILE)
+        removed = True
+        try:
+            if not os.listdir(SSL_DROPIN_DIR):
+                os.rmdir(SSL_DROPIN_DIR)
+        except OSError:
+            pass
+    if shutil.which("systemctl"):
+        subprocess.run(["systemctl", "daemon-reload"])
+    if removed:
+        print("已移除 TLS 环境变量，面板将回到 HTTP。")
+    else:
+        print("当前未启用 HTTPS，无需处理。")
+    restart_service()
+    print("提示: acme.sh 的自动续期任务仍保留，如需彻底停止请执行 acme.sh --remove -d <域名> --ecc")
+
+
+def ssl_status():
+    acme = ssl_acme_bin()
+    print("=" * 55)
+    print("                  SSL 证书状态")
+    print("=" * 55)
+    if acme:
+        version = ""
+        try:
+            lines = subprocess.run([acme, "--version"], capture_output=True, text=True, timeout=15).stdout.strip().splitlines()
+            version = lines[-1] if lines else ""
+        except Exception:
+            version = ""
+        print("acme.sh      : 已安装 " + version)
+    else:
+        print("acme.sh      : 未安装（执行 ml ssl issue 时会提示自动安装）")
+    print("续期任务     : " + ("已登记" if ssl_cron_present() else "未找到"))
+    domain = ssl_domain()
+    print("证书域名     : " + (domain or "未配置"))
+    mode = ssl_verify_mode()
+    print("验证方式     : " + (SSL_MODE_LABELS.get(mode, mode) if mode else "未配置"))
+    info = ssl_cert_summary()
+    if info:
+        print("签发机构     : " + info["issuer"])
+        print("到期时间     : " + info["enddate"] + "（剩余 " + str(info["days"]) + " 天）")
+        print("证书文件     : " + SSL_FULLCHAIN)
+    else:
+        print("证书文件     : 不存在或无法解析")
+    if os.path.exists(SSL_DROPIN_FILE):
+        print("TLS 状态     : 已启用 (" + SSL_DROPIN_FILE + ")")
+    else:
+        print("TLS 状态     : 未启用（HTTP）")
+    print("=" * 55)
+
+
+def configure_ssl(argv=None):
+    argv = list(argv or [])
+    action = argv[0].lower() if argv else ""
+    if action in ("status", "show"):
+        ssl_status()
+        return
+    if action == "issue":
+        ssl_issue(argv[1] if len(argv) > 1 else "", argv[2] if len(argv) > 2 else None)
+        return
+    if action == "renew":
+        ssl_renew()
+        return
+    if action == "off":
+        ssl_off()
+        return
+    if action:
+        print("用法: ml ssl [status|issue <域名> [dns|http]|renew|off]")
+        return
+    while True:
+        print("\033[H\033[J", end="")
+        ssl_status()
+        print("  [1] 申请或更换证书 (ml ssl issue <域名>)")
+        print("  [2] 立即续期 (ml ssl renew)")
+        print("  [3] 关闭 HTTPS (ml ssl off)")
+        print("  [0] 返回主菜单")
+        print("请直接输入数字键 [0-3] 快速执行：", end="", flush=True)
+        key = getch()
+        if key in ("0", "q", "Q", "\x03"):
+            print("\033[?1049l\033[?25h", end="", flush=True)
+            break
+        if key == "1":
+            print("\033[H\033[J", end="")
+            answer = ssl_ask("请输入要签发的域名: ")
+            if answer is None:
+                break
+            ssl_issue(answer.strip())
+            ssl_ask("\n按回车键继续...")
+        elif key == "2":
+            ssl_renew()
+            ssl_ask("\n按回车键继续...")
+        elif key == "3":
+            confirm = ssl_ask("确认关闭 HTTPS 并回到 HTTP？(y/N): ")
+            if confirm and confirm.strip().lower() in ("y", "yes"):
+                ssl_off()
+            ssl_ask("\n按回车键继续...")
+
+
+# --- aimili ssl end ---
+
 def getch():
     fd = sys.stdin.fileno()
     try:
@@ -881,8 +1335,10 @@ def main():
             configure_port()
         elif cmd == "password":
             configure_credentials()
+        elif cmd == "ssl":
+            configure_ssl(sys.argv[2:])
         else:
-            print("未知命令。可用命令: start, stop, restart, status, logs, update, uninstall, web, port, password")
+            print("未知命令。可用命令: start, stop, restart, status, logs, update, uninstall, web, port, password, ssl")
         sys.exit(0)
         
     options = {
@@ -893,6 +1349,7 @@ def main():
         '5': ("网页配置 (ml web)", configure_web),
         '6': ("端口配置 (ml port)", configure_port),
         '7': ("账号密码 (ml password)", configure_credentials),
+        's': ("SSL 证书 (ml ssl)", configure_ssl),
         '8': ("一键更新 (ml update)", update_service),
         '9': ("完全卸载 (ml uninstall)", uninstall_service),
         '0': ("退出终端", None)

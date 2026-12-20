@@ -1242,6 +1242,31 @@ class ManagerLogicTests(unittest.TestCase):
         self.assertEqual("198.51.100.30", nodes[0]["ip"])
         self.assertEqual("local_cache", manager.get_state()["last_fetch_source"])
 
+    def test_fallback_channels_supply_nodes_when_direct_blocked(self) -> None:
+        """直连官方/镜像全超时后，经在线通道出口兜底补拉官方与镜像视角。"""
+        official = valid_snapshot_rows([("198.51.100.51", "Japan", "JP")])
+        mirror = valid_snapshot_rows([("198.51.100.52", "Korea", "KR")])
+
+        def fake_via_proxy(url, ptype, host, port, verify=True, timeout=None):
+            return mirror if "github.io" in url else official
+
+        with (
+            mock.patch.object(manager, "fetch_api_text", side_effect=TimeoutError("direct blocked")),
+            mock.patch.object(manager, "channel_proxy_ports", return_value=[7929]),
+            mock.patch.object(manager, "fetch_api_text_via_proxy", side_effect=fake_via_proxy),
+            mock.patch.object(manager, "load_blacklist", return_value={}),
+            mock.patch.object(manager, "log_to_json"),
+        ):
+            nodes = manager.fetch_candidates()
+
+        self.assertEqual(
+            ["198.51.100.51", "198.51.100.52"],
+            [node["ip"] for node in nodes],
+        )
+        state = manager.get_state()
+        self.assertEqual("channel_fallback", state["last_fetch_source"])
+        self.assertIn("通道兜底", state["last_fetch_message"])
+
     def test_bundled_snapshot_seeds_local_cache(self) -> None:
         bundled_text = valid_snapshot("198.51.100.40")
         manager.BUNDLED_SNAPSHOT_FILE.write_text(bundled_text, encoding="utf-8")

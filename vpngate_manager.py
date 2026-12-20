@@ -374,7 +374,7 @@ MAX_SCAN_ROWS = env_int("MAX_SCAN_ROWS", 300, 1)
 UNION_SOURCES_ENABLED = str(os.environ.get("VPNGATE_UNION_SOURCES", "1")).strip().lower() not in {
     "0", "false", "no", "off",
 }
-UNION_SUPPLEMENT_DEADLINE_SECONDS = env_int("VPNGATE_UNION_DEADLINE_SECONDS", 25, 5, 60)
+UNION_SUPPLEMENT_DEADLINE_SECONDS = env_int("VPNGATE_UNION_DEADLINE_SECONDS", 30, 5, 60)
 CHANNEL_SOURCE_ENABLED = str(os.environ.get("VPNGATE_CHANNEL_SOURCE", "1")).strip().lower() not in {
     "0",
     "false",
@@ -383,8 +383,8 @@ CHANNEL_SOURCE_ENABLED = str(os.environ.get("VPNGATE_CHANNEL_SOURCE", "1")).stri
 }
 # 经通道节点出口取官方源要慢一些（实测一圈 60～90 秒），时限单独放开。
 CHANNEL_SOURCE_DEADLINE_SECONDS = env_int("VPNGATE_CHANNEL_DEADLINE_SECONDS", 90, 10, 180)
-API_FETCH_TIMEOUT_SECONDS = env_int("API_FETCH_TIMEOUT_SECONDS", 10, 1, 60)
-API_SOURCE_DEADLINE_SECONDS = env_int("API_SOURCE_DEADLINE_SECONDS", 10, 2, 30)
+API_FETCH_TIMEOUT_SECONDS = env_int("API_FETCH_TIMEOUT_SECONDS", 30, 1, 60)
+API_SOURCE_DEADLINE_SECONDS = env_int("API_SOURCE_DEADLINE_SECONDS", 30, 2, 60)
 OPENVPN_TEST_TIMEOUT_SECONDS = env_int("OPENVPN_TEST_TIMEOUT_SECONDS", 35, 1)
 MANUAL_TEST_NODE_LIMIT = env_int("MANUAL_TEST_NODE_LIMIT", 5, 1, 20)
 NODE_PROBE_WORKERS = env_int("NODE_PROBE_WORKERS", 5, 1, 20)
@@ -1703,6 +1703,80 @@ def supplement_official_via_channel(
         return base, 0
 
 
+def _channel_fetch_url(
+    url: str,
+    blacklist: dict[str, dict[str, Any]],
+    deadline_at: float,
+    label: str,
+) -> tuple[list[dict[str, Any]], int | None]:
+    """经在线通道端口取一个 URL，返回 (候选节点, 命中端口)。
+
+    遍历当前在监听的通道代理端口；路由未就绪（3004 / code=4 / ERR_ROUTE）
+    只记标记继续下一个端口，不在这里长轮询。全部失败则抛出最后一个异常。
+    """
+    last_err: Exception | None = None
+    used_port: int | None = None
+    for port in channel_proxy_ports():
+        remaining = int(deadline_at - time.time())
+        if remaining < 10:
+            break
+        try:
+            text = call_with_deadline(
+                lambda p=port, t=remaining: fetch_api_text_via_proxy(
+                    url, "socks", "127.0.0.1", p, True, t
+                ),
+                remaining,
+            )
+            candidates = rows_to_candidates(parse_vpngate_rows(text), blacklist)
+            if not candidates:
+                raise ValueError(f"通道代理 {label} 返回的快照没有可用候选")
+            return candidates, port
+        except Exception as exc:
+            last_err = exc
+            print(
+                f"[fetch_candidates] 通道代理端口 {port} 取 {label} 失败: {exc}",
+                flush=True,
+            )
+    if last_err is not None:
+        raise last_err
+    return [], used_port
+
+
+def supplement_fallback_via_channels(
+    base: list[dict[str, Any]],
+    blacklist: dict[str, dict[str, Any]],
+) -> tuple[list[dict[str, Any]], str]:
+    """在线源全失败时，经在线通道出口补拉官方/镜像源兜底。
+
+    与成功路径的并集补充不同，这里不依赖某个直连源先成功：直连官方、镜像
+    都超时后，再走已连上的节点隧道出口依次取官方源、镜像源，按出口 IP 并入。
+    任一来源失败只记日志，不影响其它来源；全部拿不到则返回空列表。
+    """
+    merged = list(base)
+    notes: list[str] = []
+    if not CHANNEL_SOURCE_ENABLED:
+        return merged, ""
+    deadline_at = time.time() + CHANNEL_SOURCE_DEADLINE_SECONDS
+    for label, url in api_network_sources():
+        if time.time() >= deadline_at:
+            break
+        try:
+            candidates, port = _channel_fetch_url(url, blacklist, deadline_at, label)
+            if not candidates:
+                continue
+            merged, added = merge_candidate_union(merged, candidates)
+            if added > 0:
+                notes.append(f"channel_{label} +{added}")
+                log_to_json(
+                    "INFO",
+                    "Main",
+                    f"兜底补充 通道代理端口 {port} {label}：新增 {added} 个候选节点",
+                )
+        except Exception as exc:
+            log_to_json("WARNING", "Main", f"兜底补充源 通道代理 {label} 失败: {exc}")
+    return merged, "、".join(notes)
+
+
 def fetch_candidates() -> list[dict[str, Any]]:
     blacklist = load_blacklist()
     discovery_countries = normalize_discovery_countries(
@@ -1783,6 +1857,47 @@ def fetch_candidates() -> list[dict[str, Any]]:
             failed_sources.add(source_name)
             print(f"[fetch_candidates] 节点源 {source_name} 失败: {e}", flush=True)
             log_to_json("WARNING", "Main", f"节点源 {source_name} 失败: {e}")
+
+    # 在线源全部失败：直连官方/镜像都超时后，经在线通道出口补拉一次兜底，
+    # 仍拿不到候选才回落本地缓存。通道兜底快照不覆盖现有缓存，避免把通道子集当全量。
+    fallback_candidates: list[dict[str, Any]] = []
+    fallback_note = ""
+    try:
+        fallback_candidates, fallback_note = supplement_fallback_via_channels([], blacklist)
+    except Exception as exc:
+        log_to_json("WARNING", "Main", f"通道兜底补充异常: {exc}")
+    if fallback_candidates:
+        primary_count = len(fallback_candidates)
+        filtered_candidates = filter_candidates_by_discovery_countries(
+            fallback_candidates,
+            discovery_countries,
+        )
+        scope_message = (
+            f"按国家范围 {', '.join(discovery_countries)} 筛选后保留 {len(filtered_candidates)} 个"
+            if discovery_countries
+            else f"保留全部 {len(filtered_candidates)} 个"
+        )
+        set_state(
+            last_fetch_at=time.time(),
+            last_fetch_status="ok",
+            last_fetch_source="channel_fallback",
+            last_fetch_message=(
+                f"经通道兜底获取 {primary_count} 个候选节点"
+                + (f"；并集补充 {fallback_note}" if fallback_note else "")
+                + f"，{scope_message}。"
+            ),
+            mirror_generated_at=0.0,
+            mirror_freshness="",
+            blacklisted_nodes=len(blacklist),
+        )
+        log_to_json(
+            "INFO",
+            "Main",
+            f"通道兜底获取 {primary_count} 个候选节点"
+            + (f"；并集补充 {fallback_note}" if fallback_note else "")
+            + f"，{scope_message}",
+        )
+        return filtered_candidates
 
     local_sources = [("local_cache", API_CACHE_FILE)]
     if BUNDLED_SNAPSHOT_FILE != API_CACHE_FILE:

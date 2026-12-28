@@ -106,6 +106,8 @@ class ManagerLogicTests(unittest.TestCase):
             mock.patch.object(manager.vpn_utils, "asn_categories", {}),
             mock.patch.object(manager, "API_HTTP_URL", ""),
             mock.patch.object(manager, "MIRROR_HTTP_URL", ""),
+            # 累积池默认开启，单测里关掉，避免取源用例依赖外网并按 IP 并集改变候选顺序。
+            mock.patch.object(manager, "POOL_ENABLED", False),
             mock.patch.object(manager.vpn_utils, "diagnose_api_failure", return_value=(0, "offline fixture")),
         ]
         for patcher in self.path_patches:
@@ -498,6 +500,136 @@ class ManagerLogicTests(unittest.TestCase):
         self.assertEqual(1, len(nodes))
         self.assertEqual(
             [manager.API_HTTPS_URL, "http://official.example.test/"],
+            [call.args[0] for call in fetch_mock.call_args_list],
+        )
+
+    def test_pool_source_keeps_only_live_verified_unblocked_nodes(self) -> None:
+        def ovpn_config(ip: str) -> str:
+            return (
+                "client\n"
+                "dev tun\n"
+                "proto udp\n"
+                f"remote {ip} 1194 udp\n"
+                "resolv-retry infinite\n"
+                "nobind\n"
+                "<ca>\n-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n</ca>\n"
+                "<cert>\n-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n</cert>\n"
+                "<key>\n-----BEGIN PRIVATE KEY-----\nAA==\n-----END PRIVATE KEY-----\n</key>\n"
+            )
+
+        def pool_entry(ip: str, present: bool, status: str, path: str) -> dict:
+            return {
+                "hostname": f"vpn{ip.replace('.', '-')}.example",
+                "ip": ip,
+                "country_name": "Japan",
+                "country_code": "JP",
+                "score": 100,
+                "ping_ms": 20,
+                "speed_bps": 1000,
+                "num_vpn_sessions": 1,
+                "present_in_latest_source": present,
+                "vpn_probe": {"status": status},
+                "config": {"path": f"pool/{path}"},
+            }
+
+        servers_doc = {
+            "servers": [
+                pool_entry("198.51.100.41", True, "verified", "a/cfg.json"),
+                pool_entry("198.51.100.42", False, "verified", "b/cfg.json"),
+                pool_entry("198.51.100.43", True, "offline", "c/cfg.json"),
+                pool_entry("198.51.100.44", True, "verified", "d/cfg.json"),
+            ]
+        }
+        blocked_id = manager.safe_name("JP_198.51.100.44_1194_udp")
+        blacklist = {blocked_id: {"until": 0, "reason": "fixture"}}
+
+        configs = {
+            f"{manager.POOL_BASE_URL}/a/cfg.json": "198.51.100.41",
+            f"{manager.POOL_BASE_URL}/d/cfg.json": "198.51.100.44",
+        }
+
+        def fake_fetch(url, verify_ssl=True, deadline_seconds=None):
+            if url == f"{manager.POOL_BASE_URL}/servers.json":
+                return json.dumps(servers_doc)
+            ip = configs.get(url)
+            if ip:
+                payload = base64.b64encode(ovpn_config(ip).encode("utf-8")).decode("ascii")
+                return json.dumps({"openvpn_config_base64": payload})
+            raise AssertionError(f"unexpected pool url: {url}")
+
+        with (
+            mock.patch.object(manager, "POOL_ENABLED", True),
+            mock.patch.object(manager, "POOL_FALLBACK_BASE_URLS", []),
+            mock.patch.object(manager, "fetch_api_text_with_deadline", side_effect=fake_fetch) as fetch_mock,
+            mock.patch.object(manager, "log_to_json"),
+        ):
+            nodes, total = manager.fetch_pool_candidates(blacklist)
+
+        self.assertEqual(1, total)
+        self.assertEqual(["198.51.100.41"], [node["ip"] for node in nodes])
+        self.assertIn("remote 198.51.100.41 1194 udp", nodes[0]["config_text"])
+        self.assertEqual(
+            [
+                f"{manager.POOL_BASE_URL}/servers.json",
+                f"{manager.POOL_BASE_URL}/a/cfg.json",
+                f"{manager.POOL_BASE_URL}/d/cfg.json",
+            ],
+            [call.args[0] for call in fetch_mock.call_args_list],
+        )
+
+    def test_pool_source_falls_back_to_next_mirror(self) -> None:
+        fallback = "https://fb.example.test/pool"
+        config_text = (
+            "client\n"
+            "dev tun\n"
+            "proto udp\n"
+            "remote 198.51.100.51 1194 udp\n"
+            "resolv-retry infinite\n"
+            "nobind\n"
+            "<ca>\n-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n</ca>\n"
+            "<cert>\n-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n</cert>\n"
+            "<key>\n-----BEGIN PRIVATE KEY-----\nAA==\n-----END PRIVATE KEY-----\n</key>\n"
+        )
+        servers_doc = {
+            "servers": [
+                {
+                    "hostname": "vpn51.example",
+                    "ip": "198.51.100.51",
+                    "country_name": "Japan",
+                    "country_code": "JP",
+                    "present_in_latest_source": True,
+                    "vpn_probe": {"status": "verified"},
+                    "config": {"path": "pool/a/cfg.json"},
+                }
+            ]
+        }
+
+        def fake_fetch(url, verify_ssl=True, deadline_seconds=None):
+            if url.startswith(f"{manager.POOL_BASE_URL}/"):
+                raise TimeoutError("primary mirror throttled")
+            if url == f"{fallback}/servers.json":
+                return json.dumps(servers_doc)
+            if url == f"{fallback}/a/cfg.json":
+                payload = base64.b64encode(config_text.encode("utf-8")).decode("ascii")
+                return json.dumps({"openvpn_config_base64": payload})
+            raise AssertionError(f"unexpected pool url: {url}")
+
+        with (
+            mock.patch.object(manager, "POOL_ENABLED", True),
+            mock.patch.object(manager, "POOL_FALLBACK_BASE_URLS", [fallback]),
+            mock.patch.object(manager, "fetch_api_text_with_deadline", side_effect=fake_fetch) as fetch_mock,
+            mock.patch.object(manager, "log_to_json"),
+        ):
+            nodes, total = manager.fetch_pool_candidates({})
+
+        self.assertEqual(1, total)
+        self.assertEqual("198.51.100.51", nodes[0]["ip"])
+        self.assertEqual(
+            [
+                f"{manager.POOL_BASE_URL}/servers.json",
+                f"{fallback}/servers.json",
+                f"{fallback}/a/cfg.json",
+            ],
             [call.args[0] for call in fetch_mock.call_args_list],
         )
 

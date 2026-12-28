@@ -1,3 +1,40 @@
+# AimiliVPN V2.3.9 VPNGate 累积池 · 池源 CDN 优先 · SSL 菜单渲染修复
+
+## VPNGate 累积池（新增取源）
+
+- 新增第四个节点来源：`GeorgeXie2333/vpngate-list-mirror` 的累积池清单 `pool/servers.json`，只收 `present_in_latest_source` 为真且探针状态为 `verified` 的节点，单轮上限 `POOL_MAX_NODES=200`。
+- 与既有来源按出口 IP 并集，主源优先、重复 IP 保留主列表那一份，总数仍受 `MAX_SCAN_ROWS` 约束；原「官方 HTTPS → GitHub Pages → 官方 HTTP → 镜像 HTTP」链路与并集补充顺序完全不变。
+- 单个节点拉配置失败只记 `[pool] 跳过池节点 <ip>` 并继续，不影响整轮；默认开启，`VPNGATE_POOL_SOURCE=0` 关闭。
+
+## 池清单 · CDN 优先与三级回退
+
+- 清单默认走 jsDelivr CDN（`POOL_BASE_URL`），失败依次回退 `gh-proxy.com` 前缀代理与 `raw.githubusercontent.com`，可用 `VPNGATE_POOL_FALLBACK_BASE_URLS` 覆盖。
+- 原因：池清单约 7.1 MB，直连 `raw.githubusercontent.com` 在部分线路只有 3 KB/s，40 秒总时限内必然截断（实测报 `Expecting ',' delimiter`）。改走 CDN 后同机 25 秒内拿到 20 个 verified 候选。
+
+## SSL 子菜单 · 渲染修复
+
+- SSL 子菜单改为独立缓冲区整体渲染，不再与滚屏日志叠字；选 0 直接返回，不再二次回车。
+- `configure_ssl` 纳入免回车白名单，非交互调用不再卡在输入。
+- 状态页与 `ml ssl status` 的访问地址按 TLS 实际状态显示 `https://<域名>` 或 `http://<公网IP>`，并新增「访问地址」行。
+
+## 面板在线升级 · 菜单自动同步
+
+- `web_update.py` 新增 `refresh_menu()`：升级落地新 `install.sh` 后按 heredoc 重新生成 `/usr/bin/ml`，避免只换脚本、菜单仍是旧版。
+- 注意：2.3.8 → 2.3.9 这次升级执行的是旧 `web_update.py`，`refresh_menu()` 不会自动触发，`/usr/bin/ml` 需随包手工覆盖；2.3.9 之后的升级才会自动同步。
+
+## 兼容性
+
+- 池子默认开启但不改原取源判定：任一主源成功即返回，池子只在并集阶段追加。
+- 关闭开关 `VPNGATE_POOL_SOURCE=0`；清单源顺序可用 `VPNGATE_POOL_FALLBACK_BASE_URLS` 调整。
+- systemd 单元 `EnvironmentFile=-/etc/default/aimilivpn` 带 `-`，该文件不存在不报错，无需新建。
+
+## 校验
+
+- `python -m unittest discover -s tests` 共 160 项通过。
+- 新增用例：`test_pool_source_keeps_only_live_verified_unblocked_nodes`、`test_pool_source_falls_back_to_next_mirror`。
+
+---
+
 # AimiliVPN V2.3.8 SSL 证书菜单 · 镜像回滚防护 · 通道自动接回 · 取源兜底
 
 ## SSL 证书 · 内置菜单（`ml ssl`）

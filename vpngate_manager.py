@@ -23,7 +23,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from collections import deque
+from collections import deque, Counter
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from logging import LogRecord
@@ -386,11 +386,53 @@ CHANNEL_SOURCE_ENABLED = str(os.environ.get("VPNGATE_CHANNEL_SOURCE", "1")).stri
 }
 # 经通道节点出口取官方源要慢一些（实测一圈 60～90 秒），时限单独放开。
 CHANNEL_SOURCE_DEADLINE_SECONDS = env_int("VPNGATE_CHANNEL_DEADLINE_SECONDS", 90, 10, 180)
+# 累积池补充：原有取源链路不变，额外并入 GX 镜像滚动累积池。池内历史节点按
+# 现役（present_in_latest_source）与探针状态（vpn_probe.status）收紧过滤后再入列表；
+# 默认只纳入官方探针已验证（verified）的节点，unknown/null 未经验证不进候选。
+POOL_ENABLED = str(os.environ.get("VPNGATE_POOL_SOURCE", "1")).strip().lower() not in {
+    "0",
+    "false",
+    "no",
+    "off",
+}
+POOL_BASE_URL = os.environ.get(
+    "VPNGATE_POOL_BASE_URL",
+    "https://cdn.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@main/pool",
+).strip().rstrip("/")
+# 备用池源：GitHub raw 在部分线路上会被限速到几 KB/s（7MB 清单根本下不完），
+# 主源失败时按序回退，任一源拿到可解析清单即停。
+POOL_FALLBACK_BASE_URLS = [
+    item.strip().rstrip("/")
+    for item in os.environ.get(
+        "VPNGATE_POOL_FALLBACK_BASE_URLS",
+        "https://gh-proxy.com/https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/pool,"
+        "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/pool",
+    ).split(",")
+    if item.strip()
+]
+POOL_DEADLINE_SECONDS = env_int("VPNGATE_POOL_DEADLINE_SECONDS", 40, 10, 120)
+POOL_CONFIG_DEADLINE_SECONDS = env_int("VPNGATE_POOL_CONFIG_DEADLINE_SECONDS", 12, 3, 30)
+POOL_MAX_NODES = env_int("VPNGATE_POOL_MAX_NODES", 200, 10, 2000)
+POOL_ACCEPT_STATUSES = {
+    s.strip().lower()
+    for s in os.environ.get("VPNGATE_POOL_ACCEPT_STATUSES", "verified").split(",")
+    if s.strip()
+}
 API_FETCH_TIMEOUT_SECONDS = env_int("API_FETCH_TIMEOUT_SECONDS", 30, 1, 60)
 API_SOURCE_DEADLINE_SECONDS = env_int("API_SOURCE_DEADLINE_SECONDS", 30, 2, 60)
 OPENVPN_TEST_TIMEOUT_SECONDS = env_int("OPENVPN_TEST_TIMEOUT_SECONDS", 35, 1)
 MANUAL_TEST_NODE_LIMIT = env_int("MANUAL_TEST_NODE_LIMIT", 5, 1, 20)
 NODE_PROBE_WORKERS = env_int("NODE_PROBE_WORKERS", 5, 1, 20)
+# 探活单次握手超时：免费节点链路差，12s 偏紧，慢节点容易被误判。
+PROBE_HANDSHAKE_TIMEOUT_SECONDS = env_int("PROBE_HANDSHAKE_TIMEOUT_SECONDS", 18, 5, 30)
+# 间歇类失败二次握手：超时/不可达/TLS 抖动/UNKNOWN/部分间歇 AUTH/出口 DNS，
+# 首次失败后间隔一小段时间再握一次，过滤链路抖动；系统级故障（TUN/命令/权限）不重试。
+PROBE_MAX_RETRIES = env_int("PROBE_MAX_RETRIES", 1, 0, 3)
+PROBE_RETRY_DELAY_SECONDS = env_int("PROBE_RETRY_DELAY_SECONDS", 8, 1, 30)
+PROBE_RETRYABLE_CODES = {2003, 2004, 2005, 2006, 2010}
+# 不可用节点低频复核：不等整轮全量探测，冷却期后小批量复查可能恢复的节点。
+UNREACHABLE_RECHECK_COOLDOWN_SECONDS = env_int("UNREACHABLE_RECHECK_COOLDOWN_SECONDS", 600, 60, 3600)
+UNREACHABLE_RECHECK_BATCH = env_int("UNREACHABLE_RECHECK_BATCH", 20, 1, 100)
 PROXY_FAILURE_THRESHOLD = env_int("PROXY_FAILURE_THRESHOLD", 3, 1, 10)
 SWITCH_PREFLIGHT_MAX_AGE_SECONDS = env_int("SWITCH_PREFLIGHT_MAX_AGE_SECONDS", 180, 0, 3600)
 OPENVPN_CMD = os.environ.get("OPENVPN_CMD", "openvpn")
@@ -1637,7 +1679,128 @@ def supplement_candidate_sources(
         merged, channel_added = supplement_official_via_channel(merged, blacklist)
         if channel_added > 0:
             notes.append(f"channel_official +{channel_added}")
+    if POOL_ENABLED:
+        pool_candidates, pool_total = fetch_pool_candidates(blacklist)
+        if pool_total > 0:
+            merged, pool_added = merge_candidate_union(merged, pool_candidates)
+            if pool_added > 0:
+                notes.append(f"pool +{pool_added}")
     return merged, "、".join(notes)
+
+
+def pool_base_urls() -> list[str]:
+    """返回按优先级排列的池源 base，去重且跳过空值。"""
+    urls: list[str] = []
+    for candidate in [POOL_BASE_URL, *POOL_FALLBACK_BASE_URLS]:
+        if candidate and candidate not in urls:
+            urls.append(candidate)
+    return urls
+
+
+def _pool_config_url(entry: dict[str, Any], base: str) -> str:
+    cfg = entry.get("config") or {}
+    path = str(cfg.get("path") or "")
+    if not path:
+        return ""
+    if path.startswith("pool/"):
+        path = path[len("pool/"):]
+    return f"{base}/{path}"
+
+
+def _build_pool_node(
+    entry: dict[str, Any], blacklist: dict[str, dict[str, Any]], base: str
+) -> dict[str, Any] | None:
+    cfg_url = _pool_config_url(entry, base)
+    if not cfg_url:
+        return None
+    text = fetch_api_text_with_deadline(cfg_url, True, POOL_CONFIG_DEADLINE_SECONDS)
+    doc = json.loads(text)
+    config_text = snapshot_utils.validate_openvpn_config(
+        snapshot_utils.decode_config(str(doc.get("openvpn_config_base64") or ""))
+    )
+    row = {
+        "HostName": str(entry.get("hostname") or ""),
+        "IP": str(entry.get("ip") or ""),
+        "CountryLong": str(entry.get("country_name") or ""),
+        "CountryShort": str(entry.get("country_code") or ""),
+        "Score": str(entry.get("score") or 0),
+        "Ping": str(entry.get("ping_ms") or 0),
+        "Speed": str(entry.get("speed_bps") or 0),
+        "NumVpnSessions": str(entry.get("num_vpn_sessions") or 0),
+    }
+    node = row_to_node(row, config_text)
+    entry_bl = blacklist.get(node["id"])
+    if entry_bl:
+        until = float(entry_bl.get("until", 0) or 0)
+        if until == 0 or until > time.time():
+            return None
+    return node
+
+
+def fetch_pool_candidates(blacklist: dict[str, dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    """从 GX 镜像累积池补充候选；原有取源链路保持不变。
+
+    池是历史观测的滚动累积：present_in_latest_source=False 的历史节点不进候选；
+    探针状态不在 POOL_ACCEPT_STATUSES（默认仅 verified）内的节点同样丢弃。
+    配置按池内 config 引用下载并走现有校验。任何异常只记日志，返回空列表。
+    """
+    try:
+        servers: Any = None
+        used_base = ""
+        for base in pool_base_urls():
+            try:
+                servers_doc = json.loads(
+                    fetch_api_text_with_deadline(f"{base}/servers.json", True, POOL_DEADLINE_SECONDS)
+                )
+            except Exception as exc:
+                print(f"[pool] 池清单源失败 {base}: {exc}", flush=True)
+                log_to_json("WARNING", "Main", f"累积池清单源失败 {base}: {exc}")
+                continue
+            candidate_servers = servers_doc.get("servers") if isinstance(servers_doc, dict) else None
+            if isinstance(candidate_servers, list):
+                servers = candidate_servers
+                used_base = base
+                break
+        if not isinstance(servers, list):
+            print("[pool] 累积池补充失败: 所有池清单源均不可用", flush=True)
+            log_to_json("WARNING", "Main", "累积池补充失败: 所有池清单源均不可用")
+            return [], 0
+        live = [x for x in servers if isinstance(x, dict) and x.get("present_in_latest_source")]
+        retained = [
+            x for x in live
+            if str((x.get("vpn_probe") or {}).get("status") or "").lower() in POOL_ACCEPT_STATUSES
+        ]
+        retained = retained[:POOL_MAX_NODES]
+        status_count = Counter(
+            str((x.get("vpn_probe") or {}).get("status") or "null") for x in live
+        )
+        log_to_json(
+            "INFO", "Main",
+            f"累积池：总数 {len(servers)}，现役 {len(live)}，纳入状态 {dict(status_count)}，"
+            f"按 {sorted(POOL_ACCEPT_STATUSES)} 过滤后纳入 {len(retained)}",
+        )
+        candidates: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        workers = min(NODE_PROBE_WORKERS, max(1, len(retained)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            future_map = {pool.submit(_build_pool_node, x, blacklist, used_base): x for x in retained}
+            for future in concurrent.futures.as_completed(future_map):
+                entry = future_map[future]
+                try:
+                    node = future.result()
+                except Exception as exc:
+                    print(f"[pool] 跳过池节点 {entry.get('ip')}: {exc}", flush=True)
+                    log_to_json("WARNING", "Main", f"累积池节点 {entry.get('ip')} 跳过: {exc}")
+                    continue
+                if not node or not node.get("ip") or node["ip"] in seen:
+                    continue
+                seen.add(node["ip"])
+                candidates.append(node)
+        return candidates, len(candidates)
+    except Exception as exc:
+        print(f"[pool] 累积池补充失败: {exc}", flush=True)
+        log_to_json("WARNING", "Main", f"累积池补充失败: {exc}")
+        return [], 0
 
 def call_with_deadline(func: Any, deadline_seconds: int) -> Any:
     """在独立线程里执行 func，超过时限抛 TimeoutError。"""
@@ -3875,8 +4038,9 @@ active_test_indexes = set()
 test_indexes_lock = threading.Lock()
 
 def get_free_test_index() -> int:
+    # 通道占用 tun0..tun(MAX_PROXY_CHANNELS-1)，测试网卡从通道编号之后起分配，避免撞号。
     with test_indexes_lock:
-        for idx in range(2, 100):
+        for idx in range(MAX_PROXY_CHANNELS, MAX_PROXY_CHANNELS + 80):
             if idx not in active_test_indexes:
                 active_test_indexes.add(idx)
                 return idx
@@ -3910,6 +4074,13 @@ def is_systemic_probe_failure(message: Any) -> bool:
         )
     )
 
+def _probe_error_code(message: str) -> int | None:
+    m = re.search(r"错误代码\s*(\d+)", str(message or ""))
+    return int(m.group(1)) if m else None
+
+def _probe_retryable(message: str) -> bool:
+    return _probe_error_code(message) in PROBE_RETRYABLE_CODES
+
 def probe_candidate(n_info: dict[str, Any]) -> dict[str, Any]:
     node_id = n_info["id"]
     config_text = n_info.get("config_text") or ""
@@ -3931,10 +4102,22 @@ def probe_candidate(n_info: dict[str, Any]) -> dict[str, Any]:
 
     latency = vpn_utils.ping_latency_ms(h, p)
     tun_idx = None
+    ok = False
+    message = ""
     try:
         tun_idx = get_free_test_index()
         dev_name = f"tun{tun_idx}"
-        ok, message, _ = run_openvpn_until_ready(str(temp_path), keep_alive=False, route_nopull=True, timeout=12, dev=dev_name)
+        attempts = PROBE_MAX_RETRIES + 1
+        for attempt in range(attempts):
+            ok, message, _ = run_openvpn_until_ready(
+                str(temp_path), keep_alive=False, route_nopull=True,
+                timeout=PROBE_HANDSHAKE_TIMEOUT_SECONDS, dev=dev_name,
+            )
+            if ok or attempt == attempts - 1 or not _probe_retryable(message):
+                break
+            if service_stopping.wait(PROBE_RETRY_DELAY_SECONDS):
+                message = "服务正在停止"
+                break
     finally:
         if tun_idx is not None:
             release_test_index(tun_idx)
@@ -4192,7 +4375,7 @@ def connect_node(node_id: str, *, automatic: bool = False) -> str:
                     str(config_path),
                     keep_alive=False,
                     route_nopull=True,
-                    timeout=12,
+                    timeout=PROBE_HANDSHAKE_TIMEOUT_SECONDS,
                     dev=f"tun{test_index}",
                     cancel_event=cancel_event,
                     track_pending=True,
@@ -4490,6 +4673,21 @@ def maintain_valid_nodes(force: bool = False, *, startup_preference: str | None 
         maintenance_lock.release()
         notify_node_changes()
 
+def recheck_stale_unavailable_nodes() -> list[dict[str, Any]]:
+    """低频复核：挑出冷却期之外仍判不可用的节点，小批量重新握手，复活已恢复的节点。"""
+    now = time.time()
+    with lock:
+        stale = [
+            n["id"] for n in read_nodes()
+            if n.get("probe_status") == "unavailable"
+            and now - float(n.get("probed_at") or 0) > UNREACHABLE_RECHECK_COOLDOWN_SECONDS
+        ]
+    if not stale:
+        return []
+    batch = stale[:UNREACHABLE_RECHECK_BATCH]
+    log_to_json("INFO", "Main", f"低频复核 {len(batch)} 个不可用节点...")
+    return test_multiple_nodes(batch, workers=max(1, NODE_PROBE_WORKERS // 2))
+
 def collector_loop(startup_preference: str = "") -> None:
     global last_collector_heartbeat
     preference = startup_preference
@@ -4506,6 +4704,11 @@ def collector_loop(startup_preference: str = "") -> None:
             if "没有拉取到新节点" not in res:
                 success = True
             log_to_json("INFO", "Main", f"周期同步与检测任务完成，结果: {res}")
+            if success:
+                try:
+                    recheck_stale_unavailable_nodes()
+                except Exception as exc:
+                    log_to_json("WARNING", "Main", f"不可用节点低频复核失败: {exc}")
         except Exception as exc:
             err_msg = f"周期节点同步任务执行异常: {exc}"
             print(f"[错误] {err_msg}", flush=True)

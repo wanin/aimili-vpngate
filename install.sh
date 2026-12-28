@@ -510,10 +510,13 @@ def print_status():
     print_line(format_line(f"管理后台 (Port {ui_port})", backend_status))
     print_line(format_line("连接核心 (OpenVPN)", openvpn_status))
     
-    login_ip = get_panel_host(cfg.get("host", "0.0.0.0"))
-    if ":" in login_ip:
-        login_ip = f"[{login_ip}]"
-    print_line(format_line("网页登录地址", f"{yellow}http://{login_ip}:{ui_port}/{secret_path}/{reset}"))
+    login_host = get_panel_host(cfg.get("host", "0.0.0.0"))
+    scheme = "https" if os.path.exists(SSL_DROPIN_FILE) else "http"
+    if scheme == "https" and ssl_domain():
+        login_host = ssl_domain()
+    if ":" in login_host:
+        login_host = f"[{login_host}]"
+    print_line(format_line("网页登录地址", f"{yellow}{scheme}://{login_host}:{ui_port}/{secret_path}/{reset}"))
     print_line(format_line("网页管理账号", cfg.get("username", "未配置")))
     print_line(format_line("网页管理密码", "已设置" if (cfg.get("password_hash") or cfg.get("password")) else "未配置"))
     print_line()
@@ -1221,6 +1224,9 @@ def ssl_status():
         print("证书文件     : 不存在或无法解析")
     if os.path.exists(SSL_DROPIN_FILE):
         print("TLS 状态     : 已启用 (" + SSL_DROPIN_FILE + ")")
+        if domain:
+            cfg = load_ui_cfg()
+            print("访问地址     : https://" + domain + ":" + str(cfg.get("port", 8787)) + "/" + str(cfg.get("secret_path", "")) + "/")
     else:
         print("TLS 状态     : 未启用（HTTP）")
     print("=" * 55)
@@ -1244,33 +1250,41 @@ def configure_ssl(argv=None):
     if action:
         print("用法: ml ssl [status|issue <域名> [dns|http]|renew|off]")
         return
-    while True:
-        print("\033[H\033[J", end="")
-        ssl_status()
-        print("  [1] 申请或更换证书 (ml ssl issue <域名>)")
-        print("  [2] 立即续期 (ml ssl renew)")
-        print("  [3] 关闭 HTTPS (ml ssl off)")
-        print("  [0] 返回主菜单")
-        print("请直接输入数字键 [0-3] 快速执行：", end="", flush=True)
-        key = getch()
-        if key in ("0", "q", "Q", "\x03"):
-            print("\033[?1049l\033[?25h", end="", flush=True)
-            break
-        if key == "1":
-            print("\033[H\033[J", end="")
-            answer = ssl_ask("请输入要签发的域名: ")
-            if answer is None:
+    # 独立缓冲区渲染，避免与主屏历史输出互相覆盖导致光标错位
+    print("\033[?1049h\033[?25l\033[H\033[J", end="", flush=True)
+    try:
+        while True:
+            print("\033[H", end="")
+            ssl_status()
+            print("  [1] 申请或更换证书 (ml ssl issue <域名>)")
+            print("  [2] 立即续期 (ml ssl renew)")
+            print("  [3] 关闭 HTTPS (ml ssl off)")
+            print("  [0] 返回主菜单")
+            print("请直接输入数字键 [0-3] 快速执行：\033[K", end="", flush=True)
+            print("\033[J", end="", flush=True)
+            key = getch()
+            if key in ("0", "q", "Q", "\x03"):
                 break
-            ssl_issue(answer.strip())
+            if key not in ("1", "2", "3"):
+                continue
+            # 动作会产生大量日志，切回主屏执行以便回看
+            print("\033[?1049l\033[?25h", end="", flush=True)
+            print("\033[H\033[J", end="", flush=True)
+            if key == "1":
+                answer = ssl_ask("请输入要签发的域名: ")
+                if answer is None:
+                    return
+                ssl_issue(answer.strip())
+            elif key == "2":
+                ssl_renew()
+            else:
+                confirm = ssl_ask("确认关闭 HTTPS 并回到 HTTP？(y/N): ")
+                if confirm and confirm.strip().lower() in ("y", "yes"):
+                    ssl_off()
             ssl_ask("\n按回车键继续...")
-        elif key == "2":
-            ssl_renew()
-            ssl_ask("\n按回车键继续...")
-        elif key == "3":
-            confirm = ssl_ask("确认关闭 HTTPS 并回到 HTTP？(y/N): ")
-            if confirm and confirm.strip().lower() in ("y", "yes"):
-                ssl_off()
-            ssl_ask("\n按回车键继续...")
+            print("\033[?1049h\033[?25l\033[H\033[J", end="", flush=True)
+    finally:
+        print("\033[?1049l\033[?25h", end="", flush=True)
 
 
 # --- aimili ssl end ---
@@ -1411,7 +1425,8 @@ def main():
                     print(f"执行出错: {e}")
                     
                 if func not in (start_service, stop_service, restart_service,
-                                configure_web, configure_port, configure_credentials, show_logs, update_service):
+                                configure_web, configure_port, configure_credentials, show_logs, update_service,
+                                configure_ssl):
                     input("\n操作已完成，按回车键返回主菜单...")
                     
                 # Re-enter alternate buffer and hide cursor

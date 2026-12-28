@@ -33,6 +33,10 @@ UPDATE_FILES = [
 ]
 MIRROR_DIR = "mirror"
 SERVICE_NAME = "aimilivpn"
+ML_PATH = "/usr/bin/ml"
+ML_MARKER = "cat > /usr/bin/ml <<'EOF'\n"
+ML_EOF = "\nEOF\n"
+ML_INSTALL_DIR = 'INSTALL_DIR = "/opt/aimilivpn"'
 
 
 class UpdateError(Exception):
@@ -116,6 +120,35 @@ def apply_files(package_root: Path, root: Path) -> list[str]:
     if package_mirror.is_dir():
         shutil.copytree(package_mirror, root / MIRROR_DIR, dirs_exist_ok=True)
     return copied
+
+
+def refresh_menu(root: Path, target: str | None = None) -> str:
+    """用刚落地的新安装器重新生成 ml 菜单脚本；失败只返回说明，不影响升级主体。"""
+    path = Path(target or ML_PATH)
+    try:
+        text = (root / "install.sh").read_text(encoding="utf-8")
+    except OSError as exc:
+        return f"跳过菜单同步：读取 install.sh 失败（{exc}）"
+    try:
+        start = text.index(ML_MARKER) + len(ML_MARKER)
+        end = text.index(ML_EOF, start)
+    except ValueError:
+        return "跳过菜单同步：install.sh 中未找到 ml 脚本段"
+    body = text[start:end] + "\n"
+    if "def main()" not in body or ML_INSTALL_DIR not in body:
+        return "跳过菜单同步：提取到的 ml 脚本不完整"
+    temp = path.with_name(f".{path.name}.tmp")
+    try:
+        temp.write_text(body, encoding="utf-8", newline="\n")
+        os.chmod(temp, 0o755)
+        os.replace(temp, path)
+    except OSError as exc:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        return f"跳过菜单同步：写入 {path} 失败（{exc}）"
+    return f"菜单已同步：{path}（{body.count(chr(10))} 行）"
 
 
 def restart_service(delay: int = 2) -> str:
@@ -202,6 +235,7 @@ def install_release(
 
         phase("apply", f"正在替换程序文件（V{old_version} → V{new_version}）…")
         copied = apply_files(package_root, root)
+        menu_note = refresh_menu(root)
 
     phase("restart", "文件已更新，正在重启服务…")
     mode = restart_service()
@@ -210,6 +244,7 @@ def install_release(
         "from_version": old_version,
         "to_version": new_version,
         "files": copied,
+        "menu": menu_note,
         "backup": str(backup_path),
         "restart": mode,
     }
